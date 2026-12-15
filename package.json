@@ -1,0 +1,57 @@
+{
+  "name": "dsh-breeze-read-aloud",
+  "version": "0.1.1",
+  "description": "Breeze API 语音朗读：在 DSH 中接入 Breeze TTS，可选择音色、调节语速/音量/情感表现，并提供自动朗读开关。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "tts",
+    "breeze",
+    "read-aloud",
+    "speech"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/weiwei286576/dsh-breeze-read-aloud.git"
+  },
+  "homepage": "https://github.com/weiwei286576/dsh-breeze-read-aloud#readme",
+  "bugs": {
+    "url": "https://github.com/weiwei286576/dsh-breeze-read-aloud/issues"
+  },
+  "author": "weiwei286576",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/host.test.mjs test/client.test.mjs"
+  },
+  "main": "./host/index.js",
+  "exports": {
+    ".": "./host/index.js",
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host",
+    "client",
+    "locale",
+    "docs",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  }
+}

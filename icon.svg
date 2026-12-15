@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+  <defs>
+    <linearGradient id="breezeTtsAudio" x1="5" y1="8" x2="31" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#0d9488"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#breezeTtsAudio)" d="M5.5 14.2c0-1 .8-1.8 1.8-1.8h3.9l6.2-4.8c.97-.75 2.2-.06 2.2 1.16v18.48c0 1.22-1.23 1.9-2.2 1.16l-6.2-4.8H7.3c-1 0-1.8-.8-1.8-1.8z"/>
+  <path fill="none" stroke="url(#breezeTtsAudio)" stroke-width="2.25" stroke-linecap="round" d="M23 14.2c1.35 1.2 2.1 2.75 2.1 4.8s-.75 3.6-2.1 4.8"/>
+  <path fill="none" stroke="#2563eb" stroke-opacity=".72" stroke-width="2.25" stroke-linecap="round" d="M27.4 10.8c2.4 2.2 3.65 4.97 3.65 8.2s-1.25 6-3.65 8.2"/>
+</svg>

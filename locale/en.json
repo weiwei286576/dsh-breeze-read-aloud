@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Breeze Read Aloud",
+    "description": "Read assistant replies with the Breeze API. Add an API key, pick a voice, tune speed, volume and expressiveness, and control manual and automatic read-aloud independently.",
+    "detail": "docs/DETAIL.md"
+  }
+}

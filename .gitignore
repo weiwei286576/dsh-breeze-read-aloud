@@ -1,0 +1,20 @@
+# Local dependencies and build/test output
+node_modules/
+coverage/
+dist/
+*.tgz
+
+# Secrets and local runtime data
+.env
+.env.*
+settings.json
+*.key
+.dsh/
+
+# Logs and editor/OS files
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
