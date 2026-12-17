@@ -7,7 +7,8 @@
 - **手动**：复用 DSH 官方 `ui-read-aloud` 在助手回复下渲染的按钮；本插件只控制显示/隐藏。
 - **自动**：监听页面变化，在出现新的官方可朗读按钮时以程序点击；不自行抓取消息文本，不绕过 DSH 的 read-aloud 控制器。
 - **配置**：有自己的配置面板，键为 `plugins.bundle.config` / `dsh-breeze-read-aloud`。
-- **非目标**：替换 DSH 的朗读 UI；提供音频下载；转录音频；跨设备同步 Key。
+- **签到**：可选用 Breeze 网站登录 Cookie 每日领取网站积分；这是独立于朗读 API Key 的网站登录态。设置页可启动专用的 Edge / Chrome 窗口供用户登录，Host 验证登录态后保存 Cookie；不读取日常浏览器资料，不把 Cookie 回传设置页。
+- **非目标**：替换 DSH 的朗读 UI；提供音频下载；转录音频；跨设备同步 Key / Cookie；代替用户绕过 Breeze 登录或验证码。
 
 ## 2. 文件布局
 
@@ -15,12 +16,13 @@
 | --- | --- |
 | `package.json` | DSH 本地插件清单：主入口 `host/index.js`，Client bundle，bundle patch |
 | `cordis.patch.yml` | 注册 TTS 提供方及官方朗读依赖，并将 `text-to-speech.defaultProvider` 指向 `breeze-tts` |
-| `host/index.js` | Host 半：状态/密钥、Breeze HTTP、provider、Web 路由 |
-| `client/client.js` | DSH Web 客户端半：配置 React UI、样式、官方按钮显隐、自动朗读观察器 |
+| `host/index.js` | Host 半：状态/凭据、Breeze HTTP、provider、Web 路由、每日签到调度、浏览器登录接线 |
+| `host/browser-login.js` | 无第三方依赖的专用浏览器登录控制器：启动 Edge / Chrome、通过回环 CDP 读取并筛选 Breeze Cookie、验证后交给 Host |
+| `client/client.js` | DSH Web 客户端半：配置 React UI、样式、官方按钮显隐、自动朗读观察器、签到卡片、浏览器登录卡片 |
 | `locale/zh.json`, `locale/en.json` | 插件标题、摘要和详细文档入口 |
 | `icon.svg` | 原创语音朗读图标，经受 `./icon` 导出 |
-| `test/host.test.mjs` | Host 离线单元/路由测试（8 条） |
-| `test/client.test.mjs` | 真实客户端 bundle + mock DOM 的测试（4 条） |
+| `test/host.test.mjs` | Host 离线单元/路由测试（18 条） |
+| `test/client.test.mjs` | 真实客户端 bundle + mock DOM 的测试（6 条） |
 | `README.md` | 用户安装、配置、开关语义、安全与限制 |
 | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md` | 开源发布、贡献与安全说明 |
 
@@ -96,8 +98,12 @@ JSON 字段：
 | `instructions` | string ≤4000 / `""` | 可选；空白串不发送 |
 | `autoRead` | boolean / false | 自动点击新回复的开关 |
 | `manualRead` | boolean / true | 官方按钮是否显示 |
+| `siteCookie` | string / `""` | 可选的 Breeze 网站登录 Cookie；只用于积分签到，不回传浏览器 |
+| `autoCheckIn` | boolean / true | 保存 Cookie 后是否按计划自动签到；无 Cookie 或为 false 时调度器不发请求 |
+| `checkInTime` | `HH:mm` / `08:01` | 北京时间自动签到时间 |
+| `lastCheckInDate` | `YYYY-MM-DD` / `""` | 最近一次成功领取对应的 UTC 日期；用于同一天去重 |
 
-写入时先写 `settings.json.tmp` 再 rename；若 Windows 上覆盖 rename 抛错则退回直接写入目标文件。设置或 Key 的任何变更都会触发 availability 通知。
+写入时先写 `settings.json.tmp` 再 rename；若 Windows 上覆盖 rename 抛错则退回直接写入目标文件。设置或 Key 的任何变更都会触发 availability 通知。`siteCookie` 与 API Key 同样以明文保存在本机文件中，但 `publicState()` 从不包含原 Cookie，只返回 `checkIn.hasCookie`。
 
 ### 3.5 浏览器设置桥
 
@@ -107,20 +113,45 @@ JSON 字段：
 | `POST /breeze-tts/api/save` | JSON 任意设置子集；`apiKey: ""` 或省略保留现有 Key；`clearKey: true` 清空 | 新 state |
 | `POST /breeze-tts/api/voices` | `{}` | `{ ok: true, voices, state }`；需要已保存 Key |
 | `POST /breeze-tts/api/preview` | `{ apiKey?, voiceId?, speed?, volume?, guidanceScale?, speakerBoost?, instructions? }` | `200` 原始 PCM (`audio/L16; rate=24000; channels=1`)；可用表单里尚未保存的参数及临时 Key |
+| `GET /breeze-tts/api/checkin` | 无 | 刷新（60 秒缓存）并返回 `{ ok: true, checkIn }`；不返回 Cookie |
+| `POST /breeze-tts/api/checkin` | `{}` | 手动强制签到。成功 `200 { ok, note, date, balance, credits, checkIn, state }`；失败 `400`，`error.code` 为 `check-in-failed` |
+| `POST /breeze-tts/api/save`（签到字段） | `siteCookie?: string`、`clearCookie?: true`、`autoCheckIn?: boolean`、`checkInTime?: HH:mm` | Cookie 可为整行文本或带 `Cookie:` 前缀；含 CR/LF、非法时间返回 400；更换 Cookie 清空旧签到日期与缓存 |
+| `GET /breeze-tts/api/site-login` | 无 | `{ ok: true, siteLogin, state }`；用于读取登录窗口状态，永不包含 Cookie |
+| `POST /breeze-tts/api/site-login` | `{ action: "start" }` 或 `{ action: "cancel" }` | 启动或取消专用浏览器登录，返回 `{ ok: true, siteLogin, state }`；其他 action 返回 400 `invalid-site-login-action` |
 
 保护：
 
 - 所有 `/breeze-tts/api/*` 请求必须来自 loopback Host（`localhost`、`127.0.0.1`、`::1`）；
 - POST 必须 `Content-Type: application/json`，并验证 `Origin` 与 Host 同源且 `Sec-Fetch-Site` 允许；
 - 请求体上限 64 KiB；解析失败/非对象返回明确 4xx；
-- 返回 JSON 的 `apiKey` 永远不出现在 state；`keyHint` 只暴露末 4 位（Key 短于 4 位时为空）；
+- 返回 JSON 的 `apiKey` 与 `siteCookie` 永远不出现在 state；`keyHint` 只暴露 Key 末 4 位（短于 4 位时为空），Cookie 只有布尔 `hasCookie`；
 - 预览仅在 Breeze 成功时返回音频字节；失败返回错误 JSON，不缓存。
 
 处于 DSH 自身 Web 鉴权之后的部分由宿主负责；命令行不带登录态的探测可能得到外层的 401，而不是该路由的返回。
 
 ### 3.6 内容安全
 
-插件不记录 Key 或朗读文本。Host 仅记录 provider 已注册、音色刷新的错误或合成字节数等不含正文的信息。试听固定文本 `SAMPLE_TEXT` 不来自用户当前对话；实际朗读文本由 DSH `readAloud` 传给 provider，主机端填入上游 body，浏览器不直接把它发往第三方。
+插件不记录 Key、Cookie 或朗读文本。Host 仅记录 provider 已注册、音色刷新的错误或合成字节数等不含正文的信息。试听固定文本 `SAMPLE_TEXT` 不来自用户当前对话；实际朗读文本由 DSH `readAloud` 传给 provider，主机端填入上游 body，浏览器不直接把它发往第三方。只有显式配置了 Cookie 后，Host 才会把该 Cookie 发送给 `https://breezeblue.ai/api/credits/summary` 与 `/api/credits/daily-claim`，不会发送给 `api.breeze.blue` 或其它来源。
+
+### 3.7 浏览器登录获取 Cookie
+
+`acceptBrowserCookie(rawCookie)` 是 Host 的持久化入口：
+
+1. 复用签到 Cookie 的规范化函数；若 Cookie 与已保存值不同，清空旧签到日期、缓存与旧结果，再落盘并通知状态订阅者；
+2. 立刻以新 Cookie 请求一次 `GET https://breezeblue.ai/api/credits/summary`，验证登录态并更新余额；
+3. 调用 `checkInTick()`：若自动签到开启、当前北京时间已到设定时刻且今日未领取，可立即按既有策略领取；
+4. 返回新的 `publicState()`；Cookie 原文不会出现在响应或 `siteLogin` 状态中。
+
+`createSiteLoginSession({ profileDir, verifyCookie, onCaptured })` 只负责“取得并验证候选 Cookie”：
+
+- **浏览器选择**：`findBrowserExecutable()` 优先用 `DSH_BREEZE_BROWSER` 指定的可执行文件，其次在 Windows 查找 `msedge.exe`、`chrome.exe` 的常规安装位置（macOS / Linux 亦有候选路径）。不改变系统默认浏览器。
+- **隔离资料目录**：Host 使用设置文件所在目录下的 `browser-login-profile`，不是用户日常浏览器资料；重复启动复用同一登录资料。目录创建失败时状态为 `failed`。
+- **进程启动**：随机选择仅监听 `127.0.0.1` 的空闲端口，以 `--remote-debugging-port`、`--user-data-dir`、新窗口等参数启动浏览器并打开 `https://breezeblue.ai/`（开发时可用 `DSH_BREEZE_LOGIN_URL` 覆盖）。不会注入登录脚本。
+- **Cookie 筛选**：通过回环 `/json/list` 找到页面目标，使用 Node 自带的 `WebSocket` 连接 CDP，调用 `Network.getAllCookies`。仅保留域名匹配 `breezeblue.ai`、路径适用、未过期且非 `secure:false`、名字和值符合合法 Cookie 头格式的记录；更长的路径优先，拼为单行 Cookie 请求头。不读取其它网站 Cookie。
+- **登录判定**：状态循环默认 1 秒轮询；仅当作用域内 Cookie 变化且距上次验证至少 1.5 秒时调用 `verifyCookie(header)`（即真实积分摘要端点返回成功）。失败时继续等待用户登录，不判定为成功。
+- **一次成功**：通过验证后调用 `onCaptured(header)`；Host 完成持久化后状态变为 `success` 并关闭浏览器。若保存失败则状态为 `failed`，用户可重试。
+- **终止**：用户点“取消登录”进入 `cancelled` 并强制关闭自己启动的进程；手动关闭窗口会成为 `cancelled`；默认等待 10 分钟后变为 `failed` 并关闭浏览器。取消/失败/超时均不写入 Cookie。
+- **状态形状**：`siteLogin = { active, phase, message, startedAt, endedAt }`，phase 为 `idle`、`starting`、`waiting`、`success`、`failed`、`cancelled` 之一；不含 Cookie、CDP 端口或浏览器进程细节。插件卸载时 `dispose()` 结束会话并关闭浏览器。
 
 ## 4. Client 端
 
@@ -142,6 +173,9 @@ JSON 字段：
 - Web Audio 用 `AudioContext` 解码 `Int16Array`（24k、mono）为 `AudioBuffer`；试听中关闭设置页会停止并释放播放源。
 - 试听按钮在“无已保存 Key 且当前未输入 Key”时禁用；保存按钮受 busy 状态互斥。
 - 音色使用原生 `<select>`。Windows 的 Chromium 不按页面暗色自动给下拉弹层上色，所以必须同时设置 `color-scheme:dark` 与 `option` 的显式背景/文字色；DSH 手动暗色以 `body[data-ds-dark-theme]` 标记，而不是仅看系统 `prefers-color-scheme`。暗色规则为 `#23252b` 底、`#f3f4f6` 字；浅色 option 为白底深字。
+- 签到区域只在插件自己的设置卡片内显示：积分（当前 / 今日可领或已领）、最近结果、Cookie 密码式多行输入、自动签到开关与北京时间输入；它不会向用户显示已保存的 Cookie 原文。首次读到已有 Cookie 时客户端只读 `/checkin` 获取余额和今日状态。
+- “立即签到”只在用户点击时 POST `/checkin`；“刷新积分”只 GET；“清除 Cookie”二次确认后保存 `clearCookie: true`，不会删除 API Key。所有签到请求仍走同源路由。
+- 浏览器登录卡片在签到区：未运行时显示“打开浏览器登录 Breeze”；点击 POST `/site-login` `start` 并显示等待状态、提示消息和“取消登录”。有活动会话时每 1 秒 GET `/site-login`；成功、失败、超时或用户取消后停止轮询并更新状态；成功后同时用响应中的脱敏 `state` 刷新积分 / Cookie 标志。关闭设置页会停止本地轮询，不会自动取消 Host 的登录会话。
 
 ### 4.3 手动朗读按钮
 
@@ -164,16 +198,25 @@ html[data-breeze-manual="off"] button[data-read-aloud]{display:none !important}
 - 成功触发只记录一条 `console.info("[dsh-breeze-read-aloud] auto-read clicked a new assistant reply")`，不记正文。
 - 自动关闭后停止扫描；若正在播放，DSH 播放器不会被强行停止，需在朗读控制条停止。
 
+### 4.5 每日签到
+
+- 签到的权威状态在 Host：保存的 Cookie、自动开关、北京时间、最近 UTC 领取日、当前积分和结果。Client 只渲染 `publicState().checkIn` 的脱敏信息，从不取回 Cookie。
+- Host 每 30 秒检查一次。若已保存 Cookie、`autoCheckIn=true`、当前日期（UTC）未成功领取，而且当天北京时间已到设定时刻，则进入领取流程；如果 DSH 启动时已经过了当天设定时间，会立即补领。
+- 一天只成功领取一次（以 UTC 日期记录）。成功后写入 `lastCheckInDate` 并立即请求一次积分摘要更新余额。领取失败或读取失败后至少冷却 15 分钟，不会在下一个 30 秒 tick 持续重试。
+- 手动“立即签到”不受自动开关或时间限制。上游返回“今天已经领取”会按已领取处理并同步余额；Cookie 过期（401/403）则保留失效提示、不继续发领取请求。
+- 自动签到的站点请求只发往 `https://breezeblue.ai`，使用 Cookie 与同站凭据；朗读 API 请求只发往 `https://api.breeze.blue`，使用 API Key。两套凭据独立保存、独立失败、独立脱敏。
+
 ## 5. 开发机验证记录
 
-以下是 2026-12-15 在 Windows DSH desktop 上开发时的验证范围，供复现和判断兼容性参考：
+以下记录 2026-12-15 朗读功能的 Windows DSH desktop 验证范围，以及 2026-12-16 每日签到的离线验证范围；真实 Cookie 的签到成功路径未在本机自动化验收，供复现和判断兼容性参考：
 
 1. DSH 插件页已安装列表中 `dsh-breeze-read-aloud` 条目存在，进入“查看”后显示自定义配置页，含 API Key、音色、三个滑块、增强人声、instructions、两个开关、试听 / 保存按钮；
 2. 插件详情中 4 个组件均为“运行中”：`text-to-speech`、`breeze-tts`、`read-aloud`、`ui-read-aloud`；
 3. 初始状态显示“未配置”；填入有效 Breeze Key 后状态变为“已就绪”，成功读取账号音色目录，界面不回显明文 Key（只显示末 4 位提示）；
-4. 离线测试 Host 8 条、Client 4 条全部通过；其中包括保存音色后向 DSH 只暴露该音色，以及合成时忽略 DSH 传入旧音色的回归用例；
+4. 离线测试 Host 18 条、Client 6 条，共 24 条全部通过；覆盖音色一致性回归、暗色模式下拉配色、北京时间/UTC 签到调度、Cookie 不回显、积分解析、领取成功/已领取/失败/Cookie 失效路径、完整签到设置卡片渲染，以及浏览器 Cookie 筛选、浏览器定位、`site-login` 路由、Cookie 验证保存和客户端启动→取消→轮询成功流程；
 5. 暗色模式下展开音色下拉，确认弹层为深色底、浅色文字；脱敏截图见 `docs/settings-dark-dropdown.png`；
-6. **未作为自动验收覆盖**：实际音频的主观听感、账号额度 / 计费、上游真实故障码与长回复自动朗读演示。音色目录读取成功不等同于对真实合成质量或计费的完整验收，建议配置自己的 Key 后手动试听。
+6. 浏览器登录在 2026-12-16 用本机 Edge 做过真实 CDP smoke：独立临时资料目录启动 →读取 Breeze 匿名 Cookie（不含登录 sid）→模拟验证拒绝时保持等待→取消关闭；再次启动并模拟验证通过后，回调收到了经筛选的 Cookie 头，成功后 Edge 进程已清理。测试未写入真实设置，真实账号登录后的成功路径仍依赖 Breeze 当前页面与登录流程。
+7. **未作为自动验收覆盖**：实际音频的主观听感、账号额度 / 计费、上游真实故障码与长回复自动朗读演示。音色目录读取成功不等同于对真实合成质量或计费的完整验收，建议配置自己的 Key 后手动试听。
 
 建议首次真实配置时依次验证：
 
@@ -189,4 +232,6 @@ html[data-breeze-manual="off"] button[data-read-aloud]{display:none !important}
 - Host 测试以 mock `fetch` 和临时 `DSH_HOME` 运行，不访问外网；Client 测试也不启动浏览器。
 - Windows 暂停 `rename` 覆盖等文件系统差异已有回退；不要在插件运行中手动编辑 settings.json，否则宿主内存状态可能覆盖你的改动。
 - 上游 Breeze 新接口字段变化时，音色解析兼容裸数组或 `{ voices: [...] }`；合成只接受音频字节流，若上游改为 JSON 临时链接格式则需修改 provider。
+- 浏览器登录依赖 Edge / Chrome 的 `--remote-debugging-port` 与 `Network.getAllCookies`。若本机浏览器策略禁用远程调试，或 Breeze 登录使用其它域名 / 验证码策略，自动获取会失败并保留手动粘贴入口。登录窗口必须保持打开；插件不会自动完成验证码。
+- `browser-login-profile` 是独立登录资料，保存了该窗口的 Breeze 登录 Cookie；清除插件设置中的 Cookie 不会删除此目录，也不会在 Breeze 服务端注销。需要完全退出时请撤销会话并手动删除目录。
 - 卸载请走 DSH 插件管理，不建议直接删目录。删除后 Key 仍留在 `%USERPROFILE%\.dsh\breeze-tts\settings.json`，应单独清理。

@@ -56,6 +56,14 @@ window.__ModuleLoader__.load({
 			".dsh-btts-msg.info{opacity:.8}",
 			".dsh-btts-sep{height:1px;background:rgba(128,128,128,.18);border:0;margin:1px 0}",
 			".dsh-btts-tip{font-size:11.5px;opacity:.6}",
+			".dsh-btts-checkin-card{display:flex;flex-direction:column;gap:8px;border:1px solid rgba(128,128,128,.24);border-radius:10px;padding:11px 12px;background:rgba(128,128,128,.055)}",
+			".dsh-btts-login{display:flex;flex-direction:column;gap:8px;border:1px solid rgba(100,125,255,.3);border-radius:10px;padding:11px 12px;background:rgba(100,125,255,.055)}",
+			".dsh-btts-login [data-login-phase=failed]{color:#c94d4d;opacity:1}",
+			".dsh-btts-checkin-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}",
+			".dsh-btts-checkin-grid{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap}",
+			".dsh-btts-checkin-num{font-size:24px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}",
+			".dsh-btts-checkin-meta{font-size:12px;line-height:1.55;opacity:.74}",
+			".dsh-btts .dsh-btts-time{width:112px;max-width:112px}",
 			"html[data-breeze-manual=\"off\"] button[data-read-aloud]{display:none !important}",
 		].join("\n");
 
@@ -241,7 +249,57 @@ window.__ModuleLoader__.load({
 			var previewState = useState(false);
 			var previewing = previewState[0];
 			var setPreviewing = previewState[1];
+			var cookieState = useState("");
+			var siteCookie = cookieState[0];
+			var setSiteCookie = cookieState[1];
+			var checkAutoState = useState(true);
+			var autoCheckIn = checkAutoState[0];
+			var setAutoCheckIn = checkAutoState[1];
+			var checkTimeState = useState("08:01");
+			var checkInTime = checkTimeState[0];
+			var setCheckInTime = checkTimeState[1];
+			var checkBusyState = useState("");
+			var checking = checkBusyState[0];
+			var setChecking = checkBusyState[1];
+			var loginState = useState({ active: false, phase: "idle", message: "" });
+			var siteLogin = loginState[0];
+			var setSiteLogin = loginState[1];
 			var aliveRef = useRef(true);
+			var loginTimerRef = useRef(null);
+
+			function stopLoginWatch() {
+				if (loginTimerRef.current !== null) {
+					window.clearTimeout(loginTimerRef.current);
+					loginTimerRef.current = null;
+				}
+			}
+
+			function watchSiteLogin() {
+				stopLoginWatch();
+				loginTimerRef.current = window.setTimeout(async function () {
+					loginTimerRef.current = null;
+					try {
+						var latest = await apiRequest("/site-login", "GET");
+						if (!aliveRef.current) return;
+						var nextLogin = latest && latest.siteLogin ? latest.siteLogin : { active: false, phase: "idle", message: "" };
+						setSiteLogin(nextLogin);
+						if (nextLogin.active) {
+							watchSiteLogin();
+							return;
+						}
+						if (nextLogin.phase === "success") {
+							if (latest.state) hydrate(latest.state);
+							setNotice({ kind: "ok", text: nextLogin.message || "登录成功，已自动读取并保存 Breeze Cookie。" });
+						} else if (nextLogin.message) {
+							setNotice({ kind: nextLogin.phase === "failed" ? "error" : "info", text: nextLogin.message });
+						}
+					} catch (error) {
+						if (!aliveRef.current) return;
+						setNotice({ kind: "error", text: "查询浏览器登录状态失败：" + errorMessage(error) });
+						watchSiteLogin();
+					}
+				}, 1000);
+			}
 
 			function hydrate(next) {
 				if (!next || typeof next !== "object") return;
@@ -254,18 +312,45 @@ window.__ModuleLoader__.load({
 				setInstructions(typeof next.instructions === "string" ? next.instructions : "");
 				setAutoRead(next.autoRead === true);
 				setManualRead(next.manualRead !== false);
+				setSiteCookie("");
+				var checkInfo = next.checkIn && typeof next.checkIn === "object" ? next.checkIn : {};
+				setAutoCheckIn(checkInfo.autoCheckIn !== false);
+				setCheckInTime(typeof checkInfo.checkInTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(checkInfo.checkInTime) ? checkInfo.checkInTime : "08:01");
+				var loginInfo = next.siteLogin && typeof next.siteLogin === "object"
+					? next.siteLogin
+					: { active: false, phase: "idle", message: "" };
+				setSiteLogin(loginInfo);
+				if (loginInfo.active) watchSiteLogin();
+				else stopLoginWatch();
 				publish(next);
+			}
+
+			function setCheckInfo(info) {
+				if (!info) return;
+				setData(function (previous) {
+					if (!previous) return previous;
+					return Object.assign({}, previous, { checkIn: info });
+				});
 			}
 
 			useEffect(function () {
 				aliveRef.current = true;
 				apiRequest("/state", "GET").then(function (next) {
-					if (aliveRef.current) hydrate(next);
+					if (!aliveRef.current) return;
+					hydrate(next);
+					// Populate the balance when the settings page opens. The host
+					// caches this read for 60 seconds, so re-opening is cheap.
+					if (next && next.checkIn && next.checkIn.hasCookie) {
+						apiRequest("/checkin", "GET").then(function (latest) {
+							if (aliveRef.current && latest && latest.checkIn) setCheckInfo(latest.checkIn);
+						}).catch(function () {});
+					}
 				}).catch(function (error) {
 					if (aliveRef.current) setNotice({ kind: "error", text: errorMessage(error) });
 				});
 				return function () {
 					aliveRef.current = false;
+					stopLoginWatch();
 					stopPreview();
 				};
 			}, []);
@@ -283,7 +368,7 @@ window.__ModuleLoader__.load({
 			}
 
 			var isReady = data.availability && data.availability.phase === "ready";
-			var disabled = busy !== "";
+			var disabled = busy !== "" || checking !== "";
 
 			async function handleSave(readVoices) {
 				if (disabled) return;
@@ -305,9 +390,19 @@ window.__ModuleLoader__.load({
 						instructions: instructions,
 						autoRead: autoRead,
 						manualRead: manualRead,
+						siteCookie: siteCookie,
+						autoCheckIn: autoCheckIn,
+						checkInTime: checkInTime,
 					});
 					hydrate(saved);
 					setApiKey("");
+					if (saved.checkIn && saved.checkIn.hasCookie) {
+						// Refresh the balance in the background. A slow or unavailable
+						// credits endpoint must not hold up the "saved" confirmation.
+						apiRequest("/checkin", "GET").then(function (latest) {
+							if (aliveRef.current && latest && latest.checkIn) setCheckInfo(latest.checkIn);
+						}).catch(function () {});
+					}
 					if (readVoices && saved.hasKey) {
 						setBusy("voices");
 						try {
@@ -372,6 +467,112 @@ window.__ModuleLoader__.load({
 					setNotice({ kind: "ok", text: "已清除保存的 API Key。" });
 				} catch (error) {
 					setNotice({ kind: "error", text: errorMessage(error) });
+				} finally {
+					if (aliveRef.current) setBusy("");
+				}
+			}
+
+			async function handleCheckIn() {
+				if (disabled) return;
+				if (!data.checkIn || !data.checkIn.hasCookie) {
+					setNotice({ kind: "error", text: "请先粘贴 Breeze 站点 Cookie，再点「保存设置」。" });
+					return;
+				}
+				setNotice({ kind: "info", text: "正在向 Breeze 签到，请稍候…" });
+				setChecking("now");
+				try {
+					var result = await apiRequest("/checkin", "POST", {});
+					if (result.state) {
+						setData(result.state);
+						publish(result.state);
+					} else if (result.checkIn) {
+						setCheckInfo(result.checkIn);
+					}
+					if (aliveRef.current) setNotice({ kind: "ok", text: result.note || "签到成功。" });
+				} catch (error) {
+					if (aliveRef.current) setNotice({ kind: "error", text: "签到失败：" + errorMessage(error) });
+					try {
+						var fresh = await apiRequest("/state", "GET");
+						if (aliveRef.current) {
+							setData(fresh);
+							publish(fresh);
+						}
+					} catch (_) {}
+				} finally {
+					if (aliveRef.current) setChecking("");
+				}
+			}
+
+			async function handleRefreshCheckIn() {
+				if (disabled) return;
+				setChecking("refresh");
+				try {
+					var latest = await apiRequest("/checkin", "GET");
+					if (latest && latest.checkIn) setCheckInfo(latest.checkIn);
+					if (aliveRef.current) {
+						var info = latest && latest.checkIn ? latest.checkIn : {};
+						setNotice(info.creditsNote
+							? { kind: info.credits ? "ok" : "error", text: info.creditsNote }
+							: { kind: "ok", text: "积分已刷新。" });
+					}
+				} catch (error) {
+					if (aliveRef.current) setNotice({ kind: "error", text: "刷新积分失败：" + errorMessage(error) });
+				} finally {
+					if (aliveRef.current) setChecking("");
+				}
+			}
+
+			async function handleClearCookie() {
+				if (disabled) return;
+				var info = data.checkIn || {};
+				if (!info.hasCookie && !siteCookie.trim()) return;
+				if (!window.confirm("清除已保存的 Breeze 站点 Cookie？清除后自动签到会停止，直到重新填写 Cookie。API Key 和其他朗读设置不受影响。")) return;
+				setNotice(null);
+				setChecking("clear");
+				try {
+					var saved = await apiRequest("/save", "POST", { clearCookie: true });
+					hydrate(saved);
+					setNotice({ kind: "ok", text: "已清除保存的 Breeze 站点 Cookie。" });
+				} catch (error) {
+					setNotice({ kind: "error", text: errorMessage(error) });
+				} finally {
+					if (aliveRef.current) setChecking("");
+				}
+			}
+
+			async function handleBrowserLogin() {
+				if (disabled || (siteLogin && siteLogin.active)) return;
+				setNotice({ kind: "info", text: "正在打开独立浏览器窗口，请稍候…" });
+				setBusy("login");
+				try {
+					var started = await apiRequest("/site-login", "POST", { action: "start" });
+					if (!aliveRef.current) return;
+					var info = started && started.siteLogin ? started.siteLogin : { active: false, phase: "failed", message: "" };
+					setSiteLogin(info);
+					if (info.active) {
+						setNotice({ kind: "info", text: info.message || "请在浏览器窗口里登录 Breeze；登录成功后会自动读取并保存 Cookie。" });
+						watchSiteLogin();
+					} else {
+						setNotice({ kind: "error", text: info.message || "无法打开登录浏览器。" });
+					}
+				} catch (error) {
+					if (aliveRef.current) setNotice({ kind: "error", text: errorMessage(error) });
+				} finally {
+					if (aliveRef.current) setBusy("");
+				}
+			}
+
+			async function handleCancelBrowserLogin() {
+				if (disabled || !siteLogin || !siteLogin.active) return;
+				setBusy("cancel-login");
+				try {
+					var stopped = await apiRequest("/site-login", "POST", { action: "cancel" });
+					if (!aliveRef.current) return;
+					stopLoginWatch();
+					setSiteLogin(stopped && stopped.siteLogin ? stopped.siteLogin : { active: false, phase: "cancelled", message: "" });
+					setNotice({ kind: "info", text: "已取消浏览器登录。" });
+				} catch (error) {
+					if (aliveRef.current) setNotice({ kind: "error", text: errorMessage(error) });
 				} finally {
 					if (aliveRef.current) setBusy("");
 				}
@@ -446,6 +647,38 @@ window.__ModuleLoader__.load({
 			}
 			if (!hasCurrent && voiceId) options.push(h("option", { key: voiceId, value: voiceId }, voiceId));
 
+			var checkInfo = data.checkIn && typeof data.checkIn === "object" ? data.checkIn : {};
+			var loginInfo = siteLogin && typeof siteLogin === "object" ? siteLogin : {};
+			var loginActive = loginInfo.active === true;
+			var loginPhase = typeof loginInfo.phase === "string" ? loginInfo.phase : "idle";
+			var loginMessage = typeof loginInfo.message === "string" ? loginInfo.message : "";
+			var checkCredits = checkInfo.credits && typeof checkInfo.credits === "object" ? checkInfo.credits : null;
+			var checkLast = checkInfo.last && typeof checkInfo.last === "object" ? checkInfo.last : {};
+			var hasSiteCookie = checkInfo.hasCookie === true;
+			var checkBadge = !hasSiteCookie
+				? "未配置 Cookie"
+				: checkCredits
+					? checkCredits.claimedToday
+						? "今日已签到"
+						: checkCredits.claimAvailable
+							? "今日可签到"
+							: "签到状态已读取"
+					: checkLast.ok === true
+						? "今日已签到"
+						: checkLast.ok === false ? "上次签到失败" : "等待读取积分";
+			var checkBadgeReady = hasSiteCookie && Boolean(checkCredits && (checkCredits.claimedToday || checkCredits.claimAvailable) || checkLast.ok === true);
+			var checkBalance = checkCredits && typeof checkCredits.balance === "number" ? String(checkCredits.balance) : "—";
+			var checkSummary = "";
+			if (checkCredits) {
+				if (checkCredits.claimedToday) {
+					checkSummary = "今日已领取" + (typeof checkCredits.claimAmount === "number" ? " +" + checkCredits.claimAmount + " 积分" : "");
+				} else if (checkCredits.claimAvailable) {
+					checkSummary = "今日可领取" + (typeof checkCredits.claimAmount === "number" ? " " + checkCredits.claimAmount + " 积分" : "积分");
+				} else {
+					checkSummary = "当前没有可领取的每日积分";
+				}
+			}
+
 			return h("section", { className: "dsh-btts" },
 				h("div", { className: "dsh-btts-head" },
 					h("div", null,
@@ -458,6 +691,111 @@ window.__ModuleLoader__.load({
 				data.availability && data.availability.phase !== "ready"
 					? h("div", { className: "dsh-btts-tip" }, "状态：" + data.availability.message)
 					: null,
+
+				h("div", { className: "dsh-btts-checkin-card" },
+					h("div", { className: "dsh-btts-checkin-head" },
+						h("div", null,
+							h("div", { className: "dsh-btts-label" }, "每日签到领积分"),
+							h("div", { className: "dsh-btts-hint" }, "用 Breeze 网站登录 Cookie 签到；请使用与 API Key 所属账号相同的 Breeze 网站登录态。")
+						),
+						h("span", { className: "dsh-btts-badge" + (checkBadgeReady ? " ready" : "") }, checkBadge)
+					),
+					h("div", { className: "dsh-btts-checkin-grid" },
+						h("div", null,
+							h("div", { className: "dsh-btts-checkin-num" }, checkBalance),
+							h("div", { className: "dsh-btts-checkin-meta" }, "当前积分")
+						),
+						h("div", { className: "dsh-btts-checkin-meta" },
+							checkSummary ? h("div", null, checkSummary) : null,
+							checkInfo.lastCheckInDate ? h("div", null, "已签到日期（UTC）：" + checkInfo.lastCheckInDate) : h("div", null, "还没有签到记录"),
+							checkLast.note ? h("div", null, checkLast.note) : null
+						)
+					),
+					checkInfo.creditsNote ? h("div", { className: "dsh-btts-hint" }, checkInfo.creditsNote) : null
+				),
+				h("div", { className: "dsh-btts-login" },
+					h("div", { className: "dsh-btts-label" }, "自动获取 Breeze Cookie"),
+					h("div", { className: "dsh-btts-hint" }, "推荐点下方按钮打开独立登录窗口，在该窗口中登录 breezeblue.ai。登录成功后插件会自动读取并保存 Cookie；不会读取你日常浏览器的资料。"),
+					h("div", { className: "dsh-btts-actions" },
+						h("button", {
+							type: "button",
+							className: "dsh-btts-btn primary",
+							disabled: disabled || loginActive,
+							onClick: handleBrowserLogin,
+						}, busy === "login" ? "正在打开浏览器…" : loginActive ? "等待浏览器登录…" : "打开浏览器登录 Breeze"),
+						loginActive
+							? h("button", {
+								type: "button",
+								className: "dsh-btts-btn danger",
+								disabled: disabled,
+								onClick: handleCancelBrowserLogin,
+							}, busy === "cancel-login" ? "正在取消…" : "取消登录")
+							: null
+					),
+					loginMessage
+						? h("div", {
+							className: "dsh-btts-hint",
+							role: "status",
+							"data-login-phase": loginPhase,
+						}, loginMessage)
+						: null
+				),
+				h("label", { className: "dsh-btts-field" },
+					h("span", { className: "dsh-btts-label" }, "Breeze 站点 Cookie（仅签到用）"),
+					h("textarea", {
+						rows: 2,
+						spellCheck: false,
+						autoComplete: "off",
+						value: siteCookie,
+						placeholder: hasSiteCookie
+							? "已保存站点 Cookie，留空表示不修改"
+							: "粘贴浏览器里 breezeblue.ai 的整行 Cookie",
+						onChange: function (event) { setSiteCookie(event.target.value); },
+					}),
+					h("span", { className: "dsh-btts-hint" }, "签到接口只认网站登录 Cookie，不认 API Key。可用上方按钮自动获取；也可手动从浏览器请求头复制整行 Cookie 粘贴到这里，然后点「保存设置」。Cookie 等同于登录态，会以明文保存在本机设置文件中，请勿分享给他人。")
+				),
+				h("label", { className: "dsh-btts-check" },
+					h("input", {
+						type: "checkbox", checked: autoCheckIn,
+						onChange: function (event) { setAutoCheckIn(event.target.checked); },
+					}),
+					h("span", null, "每天自动签到")
+				),
+				h("label", { className: "dsh-btts-field" },
+					h("span", { className: "dsh-btts-label" }, "自动签到时间（北京时间）"),
+					h("input", {
+						className: "dsh-btts-time",
+						type: "text",
+						inputMode: "numeric",
+						maxLength: 5,
+						placeholder: "08:01",
+						value: checkInTime,
+						onChange: function (event) { setCheckInTime(event.target.value); },
+					}),
+					h("span", { className: "dsh-btts-hint" }, "默认 08:01。Breeze 每天北京时间 08:00 换日；DSH 开着时到点自动领，过了时间才打开也会补领；同一天不会重复领取。Cookie 失效或领取失败后约 15 分钟再试。")
+				),
+				h("div", { className: "dsh-btts-actions" },
+					h("button", {
+						type: "button",
+						className: "dsh-btts-btn primary",
+						disabled: disabled || !hasSiteCookie,
+						onClick: handleCheckIn,
+					}, checking === "now" ? "正在签到…" : "立即签到"),
+					h("button", {
+						type: "button",
+						className: "dsh-btts-btn",
+						disabled: disabled || !hasSiteCookie,
+						onClick: handleRefreshCheckIn,
+					}, checking === "refresh" ? "正在刷新积分…" : "刷新积分"),
+					h("button", {
+						type: "button",
+						className: "dsh-btts-btn danger",
+						disabled: disabled || (!hasSiteCookie && !siteCookie.trim()),
+						onClick: handleClearCookie,
+					}, "清除 Cookie")
+				),
+				h("span", { className: "dsh-btts-tip" }, "填写 Cookie、关闭自动签到或修改签到时间后，请点下方「保存设置」生效。签到请求由本机 DSH 发往 breezeblue.ai。"),
+				h("hr", { className: "dsh-btts-sep" }),
 
 				h("label", { className: "dsh-btts-field" },
 					h("span", { className: "dsh-btts-label" }, "Breeze API Key"),

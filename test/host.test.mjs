@@ -10,6 +10,7 @@ process.env.DSH_HOME = home
 delete process.env.DSH_INSTALL_DIR
 
 const plugin = await import('../host/index.js?test=' + Date.now())
+const { findBrowserExecutable, buildCookieHeader } = await import('../host/browser-login.js')
 const originalFetch = globalThis.fetch
 const originalInfo = console.info
 const originalWarn = console.warn
@@ -262,4 +263,255 @@ test('clearing the key disables synthesis without a network request', async () =
     caught = error
   }
   assert.equal(caught?.code, 'sign-in-required')
+})
+
+test('check-in schedule uses Beijing time and the UTC claim day', () => {
+  const config = { autoCheckIn: true, siteCookie: 'sid=x', checkInTime: '08:01', lastCheckInDate: '' }
+  assert.equal(plugin.claimDay(Date.parse('2026-12-16T07:59:59+08:00')), '2026-12-15')
+  assert.equal(plugin.claimDay(Date.parse('2026-12-16T08:00:00+08:00')), '2026-12-16')
+  assert.equal(plugin.shouldRunScheduledCheckIn(config, Date.parse('2026-12-16T08:00:59+08:00')), false)
+  assert.equal(plugin.shouldRunScheduledCheckIn(config, Date.parse('2026-12-16T08:01:00+08:00')), true)
+  assert.equal(plugin.shouldRunScheduledCheckIn({ ...config, autoCheckIn: false }, Date.parse('2026-12-16T09:00:00+08:00')), false)
+  assert.equal(plugin.shouldRunScheduledCheckIn({ ...config, siteCookie: '' }, Date.parse('2026-12-16T09:00:00+08:00')), false)
+  assert.equal(plugin.shouldRunScheduledCheckIn({ ...config, lastCheckInDate: '2026-12-16' }, Date.parse('2026-12-16T09:00:00+08:00')), false)
+  const now = Date.parse('2026-12-16T20:00:00+08:00')
+  assert.equal(plugin.shouldRunScheduledCheckIn(config, now, now - 14 * 60_000), false)
+  assert.equal(plugin.shouldRunScheduledCheckIn(config, now, now - 15 * 60_000), true)
+})
+
+test('saving a site cookie, schedule and time never echoes the cookie', async () => {
+  let response = await invoke('POST', '/breeze-tts/api/save', { siteCookie: 'sid=bad\nsecond=line' })
+  assert.equal(response.status, 400)
+  assert.equal(response.json.error.code, 'invalid-cookie')
+
+  response = await invoke('POST', '/breeze-tts/api/save', { checkInTime: '8:01' })
+  assert.equal(response.status, 400)
+  assert.equal(response.json.error.code, 'invalid-check-in-time')
+
+  const cookie = 'session=very-private-cookie-value; theme=dark'
+  response = await invoke('POST', '/breeze-tts/api/save', {
+    siteCookie: 'Cookie: ' + cookie,
+    autoCheckIn: false,
+    checkInTime: '09:30',
+  })
+  assert.equal(response.status, 200)
+  assert.equal(JSON.stringify(response.json).includes('very-private-cookie-value'), false)
+  assert.equal(response.json.checkIn.hasCookie, true)
+  assert.equal(response.json.checkIn.autoCheckIn, false)
+  assert.equal(response.json.checkIn.checkInTime, '09:30')
+  assert.equal(response.json.checkIn.lastCheckInDate, '')
+
+  const stored = JSON.parse(readFileSync(join(home, 'breeze-tts', 'settings.json'), 'utf8'))
+  assert.equal(stored.siteCookie, cookie)
+  assert.equal(stored.autoCheckIn, false)
+  assert.equal(stored.checkInTime, '09:30')
+})
+
+test('credit summary uses the site cookie and exposes only parsed balance', async () => {
+  const cookie = 'session=summary-test-cookie; theme=dark'
+  let saved = await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie, autoCheckIn: false })
+  assert.equal(saved.status, 200)
+  const calls = installFetch(async (url, init) => {
+    const parsed = new URL(url)
+    assert.equal(parsed.origin + parsed.pathname, 'https://breezeblue.ai/api/credits/summary')
+    assert.equal(init.method, undefined)
+    assert.equal(init.headers.cookie, cookie)
+    assert.equal(init.headers.origin, 'https://breezeblue.ai')
+    assert.equal(init.headers.referer, 'https://breezeblue.ai/zh')
+    return Response.json({
+      balance: 321,
+      granted_total: 500,
+      consumed_total: 179,
+      daily_claim_claimed_today: false,
+      daily_claim_available: true,
+      daily_claim_amount: 25,
+      daily_claim_standard_amount: 20,
+      daily_claim_next_reset_at: '2026-12-17T00:00:00Z',
+    })
+  })
+  const response = await invoke('GET', '/breeze-tts/api/checkin')
+  assert.equal(response.status, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(response.json.checkIn.credits.balance, 321)
+  assert.equal(response.json.checkIn.credits.claimAvailable, true)
+  assert.equal(response.json.checkIn.credits.claimAmount, 25)
+  assert.equal(response.json.checkIn.credits.standardAmount, 20)
+  assert.equal(JSON.stringify(response.json).includes('summary-test-cookie'), false)
+})
+
+test('manual check-in claims once, persists the UTC date and refreshes the balance', async () => {
+  const cookie = 'session=claim-test-cookie; theme=dark'
+  let saved = await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie, autoCheckIn: false })
+  assert.equal(saved.status, 200)
+  let summaryReads = 0
+  const calls = installFetch(async (url, init) => {
+    const parsed = new URL(url)
+    assert.equal(init.headers.cookie, cookie)
+    if (parsed.pathname === '/api/credits/summary') {
+      summaryReads++
+      return Response.json({
+        balance: summaryReads === 1 ? 100 : 125,
+        daily_claim_claimed_today: summaryReads > 1,
+        daily_claim_available: summaryReads === 1,
+        daily_claim_amount: 25,
+      })
+    }
+    assert.equal(parsed.pathname, '/api/credits/daily-claim')
+    assert.equal(init.method, 'POST')
+    assert.equal(init.headers['content-type'], 'application/json')
+    assert.equal(init.headers.cookie, cookie)
+    assert.equal(init.body, '{}')
+    return Response.json({ ok: true, claimed: 25 })
+  })
+  const response = await invoke('POST', '/breeze-tts/api/checkin', {})
+  assert.equal(response.status, 200)
+  assert.equal(response.json.ok, true)
+  assert.equal(response.json.note, '签到成功。')
+  assert.equal(response.json.checkIn.credits.balance, 125)
+  assert.equal(response.json.checkIn.credits.claimedToday, true)
+  assert.equal(response.json.checkIn.lastCheckInDate, plugin.claimDay(Date.now()))
+  assert.equal(response.json.checkIn.last.ok, true)
+  assert.equal(calls.filter(call => call.url.endsWith('/daily-claim')).length, 1)
+  assert.equal(summaryReads, 2)
+  assert.equal(JSON.stringify(response.json).includes('claim-test-cookie'), false)
+  const stored = JSON.parse(readFileSync(join(home, 'breeze-tts', 'settings.json'), 'utf8'))
+  assert.equal(stored.lastCheckInDate, plugin.claimDay(Date.now()))
+})
+
+test('manual check-in trusts an already-claimed summary without posting again', async () => {
+  const cookie = 'session=already-claimed-cookie; theme=dark'
+  await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie, autoCheckIn: false })
+  const calls = installFetch(async (url) => {
+    assert.equal(new URL(url).pathname, '/api/credits/summary')
+    return Response.json({ balance: 88, daily_claim_claimed_today: true, daily_claim_available: false, daily_claim_amount: 10 })
+  })
+  const response = await invoke('POST', '/breeze-tts/api/checkin', {})
+  assert.equal(response.status, 200)
+  assert.equal(response.json.note, '今天已经签到过了。')
+  assert.equal(response.json.checkIn.credits.balance, 88)
+  assert.equal(response.json.checkIn.credits.claimedToday, true)
+  assert.equal(response.json.checkIn.lastCheckInDate, plugin.claimDay(Date.now()))
+  assert.equal(calls.length, 1)
+})
+
+test('failed claim reports the reason, keeps credits safe and accepts already-claimed text', async () => {
+  const cookie = 'session=claim-failure-cookie; theme=dark'
+  await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie, autoCheckIn: false })
+  let claimCalls = 0
+  installFetch(async (url) => {
+    if (new URL(url).pathname === '/api/credits/summary') {
+      return Response.json({ balance: 42, daily_claim_claimed_today: false, daily_claim_available: true })
+    }
+    claimCalls++
+    return Response.json({ message: 'already claimed today' }, { status: 409 })
+  })
+  let response = await invoke('POST', '/breeze-tts/api/checkin', {})
+  assert.equal(response.status, 200)
+  assert.equal(response.json.note, '今天已经签到过了。')
+  assert.equal(response.json.checkIn.last.ok, true)
+  assert.equal(claimCalls, 1)
+
+  // A fresh cookie clears the cached summary and lets us exercise a rejected claim.
+  await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie + '; attempt=2', autoCheckIn: false })
+  let secondClaimCalls = 0
+  installFetch(async (url) => {
+    if (new URL(url).pathname === '/api/credits/summary') {
+      return Response.json({ balance: 42, daily_claim_claimed_today: false, daily_claim_available: true })
+    }
+    secondClaimCalls++
+    return Response.json({ message: '今日领取次数已达上限' }, { status: 429 })
+  })
+  response = await invoke('POST', '/breeze-tts/api/checkin', {})
+  assert.equal(response.status, 400)
+  assert.equal(response.json.ok, false)
+  assert.equal(response.json.error.code, 'check-in-failed')
+  assert.equal(response.json.error.message, '今日领取次数已达上限')
+  assert.equal(response.json.checkIn.last.ok, false)
+  assert.equal(response.json.checkIn.credits.claimedToday, false)
+  assert.equal(secondClaimCalls, 1)
+  const stored = JSON.parse(readFileSync(join(home, 'breeze-tts', 'settings.json'), 'utf8'))
+  assert.equal(stored.lastCheckInDate, '')
+})
+
+test('an expired site cookie is reported without attempting a claim', async () => {
+  const cookie = 'session=expired-cookie; theme=dark'
+  await invoke('POST', '/breeze-tts/api/save', { siteCookie: cookie, autoCheckIn: false })
+  const calls = installFetch(async (url) => {
+    assert.equal(new URL(url).pathname, '/api/credits/summary')
+    return Response.json({ message: 'Unauthorized' }, { status: 401 })
+  })
+  let response = await invoke('GET', '/breeze-tts/api/checkin')
+  assert.equal(response.status, 200)
+  assert.equal(response.json.checkIn.credits, null)
+  assert.match(response.json.checkIn.creditsNote, /Cookie 已失效/)
+
+  response = await invoke('POST', '/breeze-tts/api/checkin', {})
+  assert.equal(response.status, 400)
+  assert.equal(response.json.error.code, 'check-in-failed')
+  assert.match(response.json.error.message, /Cookie 已失效/)
+  assert.equal(calls.some(call => call.url.endsWith('/daily-claim')), false)
+  assert.equal(calls.length, 2) // forced summary read, then initial POST summary read
+
+  response = await invoke('POST', '/breeze-tts/api/save', { clearCookie: true })
+  assert.equal(response.status, 200)
+  assert.equal(response.json.checkIn.hasCookie, false)
+  assert.equal(JSON.stringify(response.json).includes('expired-cookie'), false)
+})
+
+test('browser cookie filtering keeps only live Breeze cookies and follows path precedence', () => {
+  const now = Date.parse('2026-12-16T12:00:00Z')
+  const header = buildCookieHeader([
+    { name: 'root', value: 'r', domain: '.breezeblue.ai', path: '/', secure: true, expires: now / 1000 + 60 },
+    { name: 'api', value: 'a', domain: 'breezeblue.ai', path: '/api', secure: true, expires: -1 },
+    { name: 'summary', value: 's', domain: '.breezeblue.ai', path: '/api/credits', secure: true, expires: 0 },
+    { name: 'evil', value: 'x', domain: '.evil.example', path: '/', secure: true },
+    { name: 'expired', value: 'x', domain: '.breezeblue.ai', path: '/', secure: true, expires: now / 1000 - 1 },
+    { name: 'insecure', value: 'x', domain: '.breezeblue.ai', path: '/', secure: false },
+    { name: 'bad value', value: 'x', domain: '.breezeblue.ai', path: '/', secure: true },
+    { name: 'badname', value: 'x;injected=1', domain: '.breezeblue.ai', path: '/', secure: true },
+  ], { now })
+  assert.equal(header, 'summary=s; api=a; root=r')
+  assert.equal(buildCookieHeader(null), '')
+  assert.equal(buildCookieHeader([{ name: 'other', value: 'x', domain: 'api.breezeblue.ai', path: '/api/credits', secure: true }]), '')
+})
+
+test('browser executable detection respects an override and Windows install locations', () => {
+  assert.equal(findBrowserExecutable({ DSH_BREEZE_BROWSER: 'D:\\Browsers\\custom.exe' }, 'win32', value => value === 'D:\\Browsers\\custom.exe'), 'D:\\Browsers\\custom.exe')
+  const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+  assert.equal(findBrowserExecutable({ ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)' }, 'win32', value => value === edge), edge)
+  assert.equal(findBrowserExecutable({}, 'linux', () => false), '')
+})
+
+test('browser login routes expose status, reject unknown actions, and accept a validated cookie', async () => {
+  await invoke('POST', '/breeze-tts/api/save', { siteCookie: 'sid=old-cookie', autoCheckIn: false })
+  let response = await invoke('GET', '/breeze-tts/api/site-login')
+  assert.equal(response.status, 200)
+  assert.equal(response.json.ok, true)
+  assert.equal(response.json.siteLogin.active, false)
+  assert.equal(response.json.state.checkIn.hasCookie, true)
+  assert.equal(JSON.stringify(response.json).includes('old-cookie'), false)
+
+  response = await invoke('POST', '/breeze-tts/api/site-login', { action: 'nope' })
+  assert.equal(response.status, 400)
+  assert.equal(response.json.error.code, 'invalid-site-login-action')
+
+  const calls = installFetch(async (url, init) => {
+    assert.equal(new URL(url).pathname, '/api/credits/summary')
+    assert.equal(init.headers.cookie, 'sid=fresh-cookie; prefs=1')
+    return Response.json({ balance: 777, daily_claim_claimed_today: true, daily_claim_available: false })
+  })
+  response = await invoke('POST', '/breeze-tts/api/site-login', { action: 'accept', cookie: 'garbage' })
+  assert.equal(response.status, 400)
+
+  await assert.rejects(() => plugin.acceptBrowserCookie('bad\ncookie'))
+  assert.equal(calls.length, 0)
+  const accepted = await plugin.acceptBrowserCookie('Cookie: sid=fresh-cookie; prefs=1')
+  assert.equal(calls.length, 1)
+  assert.equal(accepted.checkIn.hasCookie, true)
+  assert.equal(accepted.checkIn.credits.balance, 777)
+  assert.equal(accepted.checkIn.credits.claimedToday, true)
+  assert.equal(accepted.checkIn.lastCheckInDate, '')
+  assert.equal(JSON.stringify(accepted).includes('fresh-cookie'), false)
+  const stored = JSON.parse(readFileSync(join(home, 'breeze-tts', 'settings.json'), 'utf8'))
+  assert.equal(stored.siteCookie, 'sid=fresh-cookie; prefs=1')
 })

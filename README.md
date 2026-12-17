@@ -2,7 +2,7 @@
 
 `dsh-breeze-read-aloud` 是一个面向 **DeepSeek Harness（DSH）** 的社区朗读插件，把 **Breeze TTS** 接入 DSH 的助手回复。它注册一个 `breeze-tts` 语音合成提供方，复用 DSH 原本的朗读按钮、分段和播放器，不另外做一套聊天界面，也不需要修改 DSH 源码或额外构建。
 
-*A community DSH plugin that brings Breeze TTS to assistant replies, with voice selection, speech controls, and manual or automatic read-aloud.*
+*A community DSH plugin that brings Breeze TTS to assistant replies, with voice selection, speech controls, manual or automatic read-aloud, and optional daily Breeze credit check-in.*
 
 > 非官方社区插件，与 Breeze、DeepSeek 均无从属或背书关系。使用朗读功能需要自行准备 Breeze API Key，并遵守对应服务条款；朗读产生的 API 用量可能计费。
 
@@ -23,6 +23,8 @@
 - **朗读参数**：语速 `0.50–2.00`、音量 `0.01–2.00`、情感表现 `guidance_scale 1.0–10.0`、`use_speaker_boost`、可选的 `instructions` 风格提示。
 - **试听**：用当前表单里尚未保存的参数请求一段 24 kHz PCM 并在窗口内播放，不会改动已保存设置。
 - **状态提示**：显示未配置 / 待验证 / 已就绪以及 Breeze 返回的错误说明。
+- **浏览器登录获取 Cookie**：在设置页点「打开浏览器登录 Breeze」，在弹出的独立浏览器窗口中登录；成功后自动读取、验证并保存 Breeze Cookie，无需手动找 `F12`。
+- **每日签到领积分**：可选配置 Breeze 网站登录 Cookie，手动签到或按北京时间自动签到；设置页显示积分余额、今日领取状态与最近一次签到结果。
 
 ## 安装
 
@@ -41,6 +43,29 @@
 3. 在 **音色** 下拉框中选择声音，按需调整语速 / 音量 / 情感表现、增强人声或填写 `instructions`。
 4. 点 **试听当前设置** 检查效果（试听使用当前表单值，不保存）；满意后点 **保存设置**。
 5. 按需勾选 **自动朗读新回复** / **显示手动朗读按钮**，再点 **保存设置**。开关只有保存后才生效。
+6. 如需签到，在设置页点 **打开浏览器登录 Breeze**，在弹出的窗口里完成登录，等待页面提示登录成功并已自动保存 Cookie；确认自动签到开关和时间后点 **保存设置**。也可以手动粘贴 Cookie。随后可以点 **立即签到** 或 **刷新积分**。
+
+### 每日签到
+
+签到是 Breeze 网站给登录用户的每日积分活动，**只认网站登录 Cookie，不认 API Key**。本功能默认不会发起签到请求，直到你填写并保存 Cookie。
+
+**方式一：自动获取（推荐）**
+
+1. 在插件设置页点 **打开浏览器登录 Breeze**。DSH Host 会在本机启动一个独立的 Microsoft Edge 或 Google Chrome 窗口，并打开 `https://breezeblue.ai`；不会读取你日常浏览器的资料。
+2. 在这个窗口里登录 Breeze（使用与 API Key 同一账号）。完成后无需复制 Cookie，也不要点「取消登录」；插件会定期检查登录态，成功后提示「登录成功，已自动读取并保存 Breeze Cookie」并自动关闭登录窗口。窗口只登录而不签到也可以，Cookie 会先被保存。
+3. 确认 **每天自动签到** 与 **自动签到时间（北京时间）**，点 **保存设置**。点 **立即签到** 可立刻领取；**刷新积分** 可读取余额与今日状态。
+
+**方式二：手动粘贴**
+
+1. 用浏览器打开 `https://breezeblue.ai` 并登录，按 `F12` → **Network** → 选一个发往 `breezeblue.ai` 的请求 → 复制请求头里的整行 `Cookie`。
+2. 粘贴到 **Breeze 站点 Cookie（仅签到用）** 文本框，按需设置自动签到开关与时间，再点 **保存设置**。
+
+登录过程中可点 **取消登录** 中止并关闭专用窗口；等待超过 10 分钟或手动关闭窗口都会结束本次登录。**清除 Cookie** 只删除插件保存的 Cookie 并停止自动签到，不会清除 API Key，也不会自动清空专用登录浏览器资料。
+
+- 默认时间为 **08:01**。Breeze 每日积分按 UTC 日期换日，即北京时间 08:00；本插件用 UTC 日期保证同一天最多自动领取一次。
+- 自动签到由 DSH Host 调度：到点时若 DSH 正在运行会自动领取；若过了设定时间才打开 DSH，会立即补领；同一天不会重复领取。
+- 获取失败、Cookie 失效或领取失败后，自动重试间隔约 15 分钟。Cookie 失效时不会发送领取请求。
+- 签到调用的是 Breeze 网站自身的积分接口 `/api/credits/summary` 与 `/api/credits/daily-claim`。它不是公开的 Developer API 稳定契约，Breeze 改版后可能需要适配。
 
 ### 开关语义
 
@@ -51,11 +76,13 @@
 
 ## 数据与安全
 
-- 设置保存在 `%USERPROFILE%\.dsh\breeze-tts\settings.json`（或 `$DSH_HOME/breeze-tts/settings.json`）。**API Key 以明文存在此本机文件中**；请不要分享、同步或上传这个文件。
-- 已保存的 Key 不回传给网页。配置接口只返回 `hasKey` 和 Key 尾部 4 位用于提示。
+- 设置保存在 `%USERPROFILE%\.dsh\breeze-tts\settings.json`（或 `$DSH_HOME/breeze-tts/settings.json`）。**API Key 和可选的网站 Cookie 都以明文存在此本机文件中**；请不要分享、同步或上传这个文件。
+- 自动登录使用独立浏览器资料目录 `%USERPROFILE%\.dsh\breeze-tts\browser-login-profile`（或 `$DSH_HOME/breeze-tts/browser-login-profile`）。其中会保存你在这个专用窗口里登录 Breeze 的 Cookie；它与日常浏览器隔离，请不要复制或上传该目录。如需彻底退出，可在 Breeze 账号中撤销会话后删除该目录。
+- 已保存的 Key 不回传给网页。配置接口只返回 `hasKey` 和 Key 尾部 4 位用于提示。已保存的 Cookie 永不回传，只返回 `hasCookie` 标志。
 - 浏览器端只访问同源 `/breeze-tts/api/*`；请求 Breeze 的是 DSH Host 端，浏览器不直接持有 Key 去访问上游。
 - 设置 API 只接受本机回环 Host；写接口还检查同源 `Origin` / `Sec-Fetch-Site` 与 `application/json`。实际运行时 DSH Web 的登录鉴权位于这些路由之前。
-- 朗读文本只发送给 `https://api.breeze.blue`。插件没有遥测，不会把 Key 或文本发给其他服务。
+- 自动登录只在点击按钮期间启动专用浏览器：调试端口仅监听 `127.0.0.1` 的随机端口，页面必须通过回环调试连接读取；Cookie 只在 Breeze 的 `api/credits/summary` 验证通过后才交给 Host 保存。插件不会把 Cookie 内容发送给设置页。
+- 朗读文本只发送给 `https://api.breeze.blue`。只有填写并保存了 Cookie 后，Host 才会把 Cookie 发给 `https://breezeblue.ai` 的积分接口。插件没有遥测，不会把 Key、Cookie 或朗读文本发给其他服务。
 
 安全报告方式见 [SECURITY.md](SECURITY.md)。
 
@@ -64,11 +91,11 @@
 | 组件 | 条目 | 作用 |
 | --- | --- | --- |
 | 语音合成 | `text-to-speech` | DSH 官方 TTS 注册表，托管并把 `breeze-tts` 设为默认提供方 |
-| 语音合成提供方 | `breeze-tts` | Host 端插件：保管设置、请求 Breeze、注册合成器 |
+| 语音合成提供方 | `breeze-tts` | Host 端插件：保管设置、请求 Breeze、注册合成器、调度每日签到 |
 | 朗读服务 | `read-aloud` | DSH 官方分段朗读控制器 |
 | 朗读按钮 | `ui-read-aloud` | DSH 官方回复操作栏朗读入口 |
 
-Host 半负责 Breeze 凭据、设置持久化、上游 HTTP 和向 DSH `textToSpeech` 注册 provider；Client 半负责 DSH 插件配置页、通过本机桥保存设置、控制官方朗读按钮的显隐，以及自动点击官方朗读按钮。
+Host 半负责 Breeze 凭据、网站 Cookie、设置持久化、上游 HTTP、每日签到调度和向 DSH `textToSpeech` 注册 provider；Client 半负责 DSH 插件配置页、通过本机桥保存设置、显示签到状态、控制官方朗读按钮的显隐，以及自动点击官方朗读按钮。
 
 更完整的接口、状态机、源码位置与限制见 [docs/DETAIL.md](docs/DETAIL.md)。
 
@@ -86,9 +113,9 @@ npm test
 node --test test/host.test.mjs test/client.test.mjs
 ```
 
-离线用例不需要真实 Key。Host 的 `fetch`、文件系统和官方模块用测试替身；Client 用 VM + mock React / DOM / fetch 加载真实客户端 bundle。
+离线用例不需要真实 Key 或 Cookie。Host 的 `fetch`、文件系统和官方模块用测试替身；Client 用 VM + mock React / DOM / fetch 加载真实客户端 bundle。
 
-覆盖：provider 与路由注册、初始状态不回显 Key、跨站 / 非 JSON / 非回环拒绝、设置保存与范围夹取、音色分页与鉴权头、试听 PCM 与未保存参数、合成流与错误码映射、保存音色后向 DSH 暴露的唯一音色、合成时忽略 DSH 传入的旧音色、清除 Key 后不发请求；以及客户端工厂 / 导出、插槽注册、手动显隐、暗色模式下拉配色、自动朗读不重播旧回复且只点新出现按钮。
+覆盖：provider 与路由注册、初始状态不回显 Key 或 Cookie、跨站 / 非 JSON / 非回环拒绝、设置保存与范围夹取、音色分页与鉴权头、试听 PCM 与未保存参数、合成流与错误码映射、保存音色后向 DSH 暴露的唯一音色、合成时忽略 DSH 传入的旧音色、清除 Key 后不发请求；北京时间/UTC 签到调度、Cookie 与时间校验、积分解析、首次领取、已领取、领取失败、Cookie 失效、清除 Cookie、浏览器 Cookie 域名/路径/有效期/安全检查、浏览器可执行文件定位、浏览器登录接口与接受已验证 Cookie；以及客户端工厂 / 导出、插槽注册、手动显隐、暗色模式下拉配色、自动朗读不重播旧回复且只点新出现按钮、完整签到设置卡片渲染、浏览器登录开始、取消和轮询成功的界面流程。当前为 Host 18 条 + Client 6 条，共 24 条离线测试。
 
 自动测试不代替真实听感、账号额度与计费验证；这些需要配置自己的 Breeze Key 后手动试听。
 
@@ -101,10 +128,12 @@ node --test test/host.test.mjs test/client.test.mjs
 - 如果在 DSH 已启动时修改脚本，需要重新加载插件或重启 DSH，Host 改动才会生效；保存音色后旧朗读计划可能因音色变化而提示重新朗读，再点一次朗读会使用新音色。
 - 自动朗读依赖 DSH 官方回复操作栏的 `button[data-read-aloud]` DOM 语义；若 DSH 升级改了该控件，手动配置和 provider 仍在，但自动点击可能失效，需要重新适配。
 - 自动朗读是客户端尽力而为的 UI 触发，不会替代 DSH 播放器；一旦用户在同一朗读按钮上先手动开始朗读，该按钮会被记为已处理，避免重复触发。
+- 每日签到依赖 Breeze 网站 Cookie 和未公开的网站积分接口；登录过期、站点改版、风控或积分规则调整都可能导致签到失败。插件不会自动刷新登录 Cookie，也不会绕过站点限制。
+- 自动登录需要本机装有 Microsoft Edge 或 Google Chrome。若都找不到，设置页会提示失败，仍可使用手动粘贴方式；登录窗口需要留在打开状态，直到插件提示成功或超时。
 
 ## 卸载
 
-优先在 DSH 插件页卸载 `dsh-breeze-read-aloud`（或从 profile bundle 列表中移除）。设置文件在 DSH 用户目录下的 `breeze-tts`，卸载不会自动删除；不再使用时请自行删除该目录里的 Key。
+优先在 DSH 插件页卸载 `dsh-breeze-read-aloud`（或从 profile bundle 列表中移除）。设置文件在 DSH 用户目录下的 `breeze-tts`，卸载不会自动删除；不再使用时请自行删除该目录里的 API Key 和网站 Cookie。
 
 ## 贡献与许可
 

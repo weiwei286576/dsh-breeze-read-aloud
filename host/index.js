@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { createSiteLoginSession } from './browser-login.js'
 
 export const name = 'dsh-breeze-read-aloud'
 export const inject = ['textToSpeech', 'webServer']
@@ -22,6 +23,12 @@ const MAX_VOICE_PAGES = 20
 const SAMPLE_RATE = 24_000
 const MAX_CHARACTERS = 1_000
 const SAMPLE_TEXT = '你好，我是 Breeze。现在听到的是当前选择的音色和朗读参数。你可以先试听，再调整语速、音量和情感表现。'
+const SITE_ORIGIN = 'https://breezeblue.ai'
+const DEFAULT_CHECK_IN_TIME = '08:01'
+const CHECK_IN_RETRY_MS = 15 * 60_000
+const CHECK_IN_INTERVAL_MS = 30_000
+const CHECK_IN_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
+const SITE_COOKIE_MAX = 16_384
 const DEFAULT_VOICES = [
   { voice_id: 'voc_8rsb3nhb7645', name: 'Breeze Voice 1' },
   { voice_id: 'voc_xeh3w54cqvnp', name: 'Breeze Voice 2' },
@@ -92,6 +99,18 @@ function sanitizeVoice(raw) {
   return { voice_id: id, name, tags }
 }
 
+function normalizeSiteCookie(value) {
+  let cookie = typeof value === 'string' ? value.trim() : ''
+  cookie = cookie.replace(/^cookie\s*:/i, '').trim()
+  if (/[\r\n]/.test(cookie)) return ''
+  return cookie.slice(0, SITE_COOKIE_MAX)
+}
+
+function normalizeCheckInTime(value, fallback = DEFAULT_CHECK_IN_TIME) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return CHECK_IN_TIME_RE.test(text) ? text : fallback
+}
+
 function normalizeVoices(raw) {
   const voices = []
   const seen = new Set()
@@ -113,6 +132,12 @@ function normalizeState(raw) {
   if (!voiceId || !voices.some(voice => voice.voice_id === voiceId)) voiceId = voices[0].voice_id
   return {
     apiKey: typeof source.apiKey === 'string' ? source.apiKey.trim() : '',
+    siteCookie: normalizeSiteCookie(source.siteCookie),
+    autoCheckIn: source.autoCheckIn !== false,
+    checkInTime: normalizeCheckInTime(source.checkInTime),
+    lastCheckInDate: typeof source.lastCheckInDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(source.lastCheckInDate)
+      ? source.lastCheckInDate
+      : '',
     voiceId,
     voices,
     speed: clampNumber(source.speed, 0.5, 2, 1),
@@ -144,6 +169,10 @@ function persist(candidate) {
   mkdirSync(dirname(file), { recursive: true })
   const serialized = JSON.stringify({
     apiKey: candidate.apiKey,
+    siteCookie: candidate.siteCookie,
+    autoCheckIn: candidate.autoCheckIn,
+    checkInTime: candidate.checkInTime,
+    lastCheckInDate: candidate.lastCheckInDate,
     voiceId: candidate.voiceId,
     voices: candidate.voices,
     speed: candidate.speed,
@@ -194,6 +223,61 @@ function notifyAvailability() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Breeze website daily credit check-in
+//
+// The audio API and the website have separate credentials. Text-to-speech uses
+// the API key, while the site's daily credit claim only accepts its login
+// cookie. The cookie is stored beside the API key and is never returned to the
+// browser or written to logs.
+
+let checkInState = { at: null, ok: null, note: '' }
+let checkInAttemptAt = 0
+let checkInInFlight = null
+let creditsCache = { at: 0, value: null, note: '', authFailed: false }
+let siteLoginSession = null
+
+function claimDay(nowMs = Date.now()) {
+  // The site resets at 00:00 UTC (08:00 in Beijing), so the UTC calendar date
+  // is the natural "check-in day" regardless of the computer's timezone.
+  return new Date(nowMs).toISOString().slice(0, 10)
+}
+
+function minutesOfTime(text) {
+  const match = CHECK_IN_TIME_RE.exec(String(text || ''))
+  return match ? Number(match[1]) * 60 + Number(match[2]) : 8 * 60 + 1
+}
+
+function shouldRunScheduledCheckIn(config, nowMs = Date.now(), lastAttemptAt = 0) {
+  if (!config?.autoCheckIn || !config?.siteCookie) return false
+  if (config.lastCheckInDate === claimDay(nowMs)) return false
+  // Compare against Beijing (fixed UTC+8) wall-clock time.
+  const beijing = new Date(nowMs + 8 * 60 * 60_000)
+  const minuteOfDay = beijing.getUTCHours() * 60 + beijing.getUTCMinutes()
+  if (minuteOfDay < minutesOfTime(normalizeCheckInTime(config.checkInTime))) return false
+  if (lastAttemptAt && nowMs - lastAttemptAt < CHECK_IN_RETRY_MS) return false
+  return true
+}
+
+function publicCheckInState() {
+  return {
+    autoCheckIn: state.autoCheckIn,
+    checkInTime: state.checkInTime,
+    hasCookie: Boolean(state.siteCookie),
+    lastCheckInDate: state.lastCheckInDate,
+    last: { ...checkInState },
+    credits: creditsCache.value ? { ...creditsCache.value } : null,
+    creditsNote: creditsCache.note,
+    creditsAt: creditsCache.at || null,
+  }
+}
+
+function publicSiteLoginState() {
+  return siteLoginSession
+    ? siteLoginSession.getStatus()
+    : { active: false, phase: 'idle', message: '', startedAt: null, endedAt: null }
+}
+
 function publicState() {
   return {
     ok: true,
@@ -208,6 +292,8 @@ function publicState() {
     instructions: state.instructions,
     autoRead: state.autoRead,
     manualRead: state.manualRead,
+    checkIn: publicCheckInState(),
+    siteLogin: publicSiteLoginState(),
     availability: availability(),
   }
 }
@@ -410,6 +496,223 @@ async function refreshVoicesFromRoute() {
   }
 }
 
+function parseCreditsSummary(text) {
+  try {
+    const data = JSON.parse(text)
+    if (!data || typeof data !== 'object') return null
+    return {
+      balance: typeof data.balance === 'number' ? data.balance : null,
+      grantedTotal: typeof data.granted_total === 'number' ? data.granted_total : null,
+      consumedTotal: typeof data.consumed_total === 'number' ? data.consumed_total : null,
+      claimedToday: data.daily_claim_claimed_today === true,
+      claimAvailable: data.daily_claim_available === true,
+      claimAmount: typeof data.daily_claim_amount === 'number' ? data.daily_claim_amount : null,
+      standardAmount: typeof data.daily_claim_standard_amount === 'number' ? data.daily_claim_standard_amount : null,
+      nextResetAt: typeof data.daily_claim_next_reset_at === 'string' ? data.daily_claim_next_reset_at : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+async function siteFetch(pathname, init = {}) {
+  if (!state.siteCookie) throw new Error('请先填写并保存 Breeze 站点登录 Cookie。')
+  const response = await fetch(`${SITE_ORIGIN}${pathname}`, {
+    ...init,
+    headers: {
+      accept: 'application/json',
+      origin: SITE_ORIGIN,
+      referer: `${SITE_ORIGIN}/zh`,
+      ...(init.headers || {}),
+      cookie: state.siteCookie,
+    },
+    signal: AbortSignal.timeout(20_000),
+  })
+  const text = await response.text()
+  return { status: response.status, ok: response.ok, text }
+}
+
+async function verifyBrowserCookie(cookie) {
+  try {
+    const response = await fetch(`${SITE_ORIGIN}/api/credits/summary`, {
+      headers: {
+        accept: 'application/json',
+        origin: SITE_ORIGIN,
+        referer: `${SITE_ORIGIN}/zh`,
+        cookie,
+      },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!response.ok) return false
+    return parseCreditsSummary(await response.text()) !== null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Persist a Cookie captured by the dedicated login browser. Kept separate from
+ * saveFromRoute because the settings page intentionally never receives the
+ * saved Cookie value back.
+ */
+export async function acceptBrowserCookie(rawCookie) {
+  const nextCookie = normalizeSiteCookie(rawCookie)
+  if (!nextCookie) throw new Error('浏览器里没有可用的 Breeze 登录 Cookie。')
+  const changed = nextCookie !== state.siteCookie
+  const candidate = { ...state, siteCookie: nextCookie }
+  if (changed) {
+    candidate.lastCheckInDate = ''
+    checkInState = { at: null, ok: null, note: '' }
+    checkInAttemptAt = 0
+    creditsCache = { at: 0, value: null, note: '', authFailed: false }
+  }
+  persist(candidate)
+  state = candidate
+  notifyAvailability()
+  await refreshCredits(true)
+  try {
+    checkInTick()
+  } catch (error) {
+    console.warn(LOG, 'check-in after browser login failed:', error?.message ?? String(error))
+  }
+  return publicState()
+}
+
+function getSiteLoginSession() {
+  if (!siteLoginSession) {
+    siteLoginSession = createSiteLoginSession({
+      profileDir: join(dirname(settingsPath()), 'browser-login-profile'),
+      verifyCookie: verifyBrowserCookie,
+      onCaptured: async cookie => { await acceptBrowserCookie(cookie) },
+    })
+  }
+  return siteLoginSession
+}
+
+/** Read the site's credit summary. The cache is intentionally short-lived. */
+async function refreshCredits(force = false) {
+  if (!state.siteCookie) {
+    creditsCache = { at: 0, value: null, note: '还没有保存 Breeze 站点登录 Cookie。', authFailed: false }
+    return null
+  }
+  const now = Date.now()
+  if (!force && creditsCache.at && now - creditsCache.at < 60_000) return creditsCache.value
+  try {
+    const summary = await siteFetch('/api/credits/summary')
+    if (summary.status === 401 || summary.status === 403) {
+      creditsCache = { at: now, value: null, note: 'Breeze 站点登录 Cookie 已失效，请重新复制。', authFailed: true }
+      return null
+    }
+    if (!summary.ok) {
+      creditsCache = { at: now, value: null, note: `读取 Breeze 积分失败（HTTP ${summary.status}）。`, authFailed: false }
+      return null
+    }
+    const parsed = parseCreditsSummary(summary.text)
+    creditsCache = {
+      at: now,
+      value: parsed,
+      note: parsed ? '' : 'Breeze 积分接口返回的内容无法解析，Cookie 可能已失效。',
+      authFailed: !parsed,
+    }
+    return parsed
+  } catch (error) {
+    creditsCache = {
+      at: now,
+      value: null,
+      note: '无法读取 Breeze 积分：' + (error?.message || String(error)),
+      authFailed: false,
+    }
+    return null
+  }
+}
+
+function rememberCheckedToday(day) {
+  const candidate = { ...state, lastCheckInDate: day }
+  persist(candidate)
+  state = candidate
+}
+
+function claimErrorMessage(status, text, json) {
+  if (status === 401 || status === 403) return 'Breeze 站点登录 Cookie 已失效，请重新复制。'
+  const detail = json?.message || json?.detail || json?.error?.message || json?.error
+  if (typeof detail === 'string' && detail.trim()) return detail.trim().slice(0, 300)
+  if (typeof text === 'string' && text.trim().startsWith('{') === false && text.trim()) {
+    return text.trim().replace(/\s+/g, ' ').slice(0, 200)
+  }
+  return `签到失败（HTTP ${status}）。`
+}
+
+async function performCheckIn(force = false) {
+  const today = claimDay()
+  if (!state.autoCheckIn && !force) return { ok: true, skipped: '自动签到已关闭。', date: today }
+  if (!state.siteCookie) {
+    const note = '请先填写并保存 Breeze 站点登录 Cookie。'
+    checkInState = { at: Date.now(), ok: false, note }
+    return { ok: false, reason: note, date: today }
+  }
+  if (!force && state.lastCheckInDate === today) return { ok: true, skipped: '今天已经签过到了。', date: today }
+  checkInAttemptAt = Date.now()
+  try {
+    const before = await refreshCredits(true)
+    if (!before && creditsCache.authFailed) {
+      checkInState = { at: Date.now(), ok: false, note: creditsCache.note }
+      return { ok: false, reason: creditsCache.note, date: today }
+    }
+    if (before?.claimedToday) {
+      rememberCheckedToday(today)
+      const note = '今天已经签到过了。'
+      checkInState = { at: Date.now(), ok: true, note }
+      return { ok: true, note, date: today, balance: before.balance, credits: before }
+    }
+
+    const claim = await siteFetch('/api/credits/daily-claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    let json = null
+    try { json = JSON.parse(claim.text) } catch {}
+    const already = /ALREADY|already_claim|already.?claimed|已领取|已签到|今日已领/i.test(claim.text || '')
+    const accepted = claim.ok && !(json && json.ok === false)
+    if (accepted || already) {
+      rememberCheckedToday(today)
+      const note = accepted ? '签到成功。' : '今天已经签到过了。'
+      checkInState = { at: Date.now(), ok: true, note }
+      await refreshCredits(true)
+      return {
+        ok: true,
+        note,
+        date: today,
+        balance: creditsCache.value?.balance ?? null,
+        credits: json,
+      }
+    }
+    const note = claimErrorMessage(claim.status, claim.text, json)
+    checkInState = { at: Date.now(), ok: false, note }
+    return { ok: false, reason: note, date: today }
+  } catch (error) {
+    const note = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? '连接 Breeze 站点超时，请稍后重试。'
+      : '签到失败：' + (error?.message || String(error))
+    checkInState = { at: Date.now(), ok: false, note }
+    return { ok: false, reason: note, date: today }
+  }
+}
+
+function checkIn(force = false) {
+  if (checkInInFlight) return checkInInFlight
+  const run = performCheckIn(force).finally(() => { checkInInFlight = null })
+  checkInInFlight = run
+  return run
+}
+
+function checkInTick(nowMs = Date.now()) {
+  if (!shouldRunScheduledCheckIn(state, nowMs, checkInAttemptAt)) return
+  void checkIn(false).catch(error => {
+    console.warn(LOG, 'scheduled check-in failed:', error?.message ?? String(error))
+  })
+}
+
 function saveFromRoute(payload) {
   const candidate = { ...state }
   let keyChanged = false
@@ -427,6 +730,32 @@ function saveFromRoute(payload) {
     candidate.voices = DEFAULT_VOICES.map(voice => ({ ...voice }))
     candidate.voiceId = candidate.voices[0].voice_id
     authProblem = ''
+  }
+  let cookieChanged = false
+  if (payload.clearCookie === true) {
+    cookieChanged = candidate.siteCookie !== ''
+    candidate.siteCookie = ''
+  } else if (typeof payload.siteCookie === 'string' && payload.siteCookie.trim()) {
+    if (/[\r\n]/.test(payload.siteCookie)) {
+      throw new RequestError(400, '站点 Cookie 必须是单行文本。', 'invalid-cookie')
+    }
+    const nextCookie = normalizeSiteCookie(payload.siteCookie)
+    cookieChanged = nextCookie !== state.siteCookie
+    candidate.siteCookie = nextCookie
+  }
+  if (cookieChanged) {
+    candidate.lastCheckInDate = ''
+    checkInState = { at: null, ok: null, note: '' }
+    checkInAttemptAt = 0
+    creditsCache = { at: 0, value: null, note: '', authFailed: false }
+  }
+  if (typeof payload.autoCheckIn === 'boolean') candidate.autoCheckIn = payload.autoCheckIn
+  if (payload.checkInTime !== undefined) {
+    const nextTime = typeof payload.checkInTime === 'string' ? payload.checkInTime.trim() : ''
+    if (!CHECK_IN_TIME_RE.test(nextTime)) {
+      throw new RequestError(400, '自动签到时间必须使用 HH:mm 格式。', 'invalid-check-in-time')
+    }
+    candidate.checkInTime = nextTime
   }
   if (typeof payload.voiceId === 'string') {
     const voiceId = payload.voiceId.trim().slice(0, 256)
@@ -573,7 +902,22 @@ async function route(req, res) {
     sendJson(res, 200, publicState())
     return
   }
-  if (method === 'POST' && (pathname === ROUTE_PREFIX + '/save' || pathname === ROUTE_PREFIX + '/voices' || pathname === ROUTE_PREFIX + '/preview')) {
+  if (method === 'GET' && pathname === ROUTE_PREFIX + '/checkin') {
+    await refreshCredits(false)
+    sendJson(res, 200, { ok: true, checkIn: publicCheckInState() })
+    return
+  }
+  if (method === 'GET' && pathname === ROUTE_PREFIX + '/site-login') {
+    sendJson(res, 200, { ok: true, siteLogin: publicSiteLoginState(), state: publicState() })
+    return
+  }
+  if (method === 'POST' && (
+    pathname === ROUTE_PREFIX + '/save'
+    || pathname === ROUTE_PREFIX + '/voices'
+    || pathname === ROUTE_PREFIX + '/preview'
+    || pathname === ROUTE_PREFIX + '/checkin'
+    || pathname === ROUTE_PREFIX + '/site-login'
+  )) {
     if (!isSameOrigin(req)) {
       sendError(res, 403, '已拒绝跨站写入请求。', 'forbidden-origin')
       return
@@ -597,6 +941,29 @@ async function route(req, res) {
       } else if (pathname.endsWith('/voices')) {
         const voices = await refreshVoicesFromRoute()
         sendJson(res, 200, { ok: true, voices, state: publicState() })
+      } else if (pathname.endsWith('/site-login')) {
+        const action = payload && typeof payload.action === 'string' ? payload.action : ''
+        if (action === 'start') {
+          const siteLogin = await getSiteLoginSession().start()
+          sendJson(res, 200, { ok: true, siteLogin, state: publicState() })
+        } else if (action === 'cancel') {
+          const siteLogin = await getSiteLoginSession().cancel()
+          sendJson(res, 200, { ok: true, siteLogin, state: publicState() })
+        } else {
+          throw new RequestError(400, '未知的浏览器登录操作。', 'invalid-site-login-action')
+        }
+      } else if (pathname.endsWith('/checkin')) {
+        const result = await checkIn(true)
+        if (result.ok) {
+          sendJson(res, 200, { ...result, checkIn: publicCheckInState(), state: publicState() })
+        } else {
+          sendJson(res, 400, {
+            ok: false,
+            error: { code: 'check-in-failed', message: result.reason || '签到失败。' },
+            checkIn: publicCheckInState(),
+            state: publicState(),
+          })
+        }
       } else {
         const bytes = await previewAudio(payload)
         if (!res.writableEnded) {
@@ -624,6 +991,8 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     availabilityStopped = true
     availabilityListeners.clear()
+    siteLoginSession?.dispose()
+    siteLoginSession = null
   }, 'breeze-tts: availability lifetime')
 
   ctx.effect(() => ctx.textToSpeech.register({
@@ -656,5 +1025,26 @@ export function apply(ctx) {
     },
   }), 'breeze-tts: HTTP API')
 
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      try {
+        checkInTick()
+      } catch (error) {
+        console.warn(LOG, 'check-in timer failed:', error?.message ?? String(error))
+      }
+    }, CHECK_IN_INTERVAL_MS)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, 'breeze-tts: daily check-in schedule')
+
+  // Also catch up immediately when DSH starts after the configured time.
+  try {
+    checkInTick()
+  } catch (error) {
+    console.warn(LOG, 'initial check-in check failed:', error?.message ?? String(error))
+  }
+
   console.info(LOG, state.apiKey ? 'provider registered (API key configured)' : 'provider registered (waiting for API key)')
 }
+
+export { claimDay, shouldRunScheduledCheckIn }

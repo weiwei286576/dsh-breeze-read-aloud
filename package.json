@@ -1,7 +1,7 @@
 {
   "name": "dsh-breeze-read-aloud",
-  "version": "0.1.1",
-  "description": "Breeze API 语音朗读：在 DSH 中接入 Breeze TTS，可选择音色、调节语速/音量/情感表现，并提供自动朗读开关。",
+  "version": "0.3.0",
+  "description": "Breeze API 语音朗读：在 DSH 中接入 Breeze TTS，可选择音色、调节语速/音量/情感表现，支持自动朗读、浏览器登录获取签到 Cookie 和每日签到领积分。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -43,6 +43,8 @@
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
     "LICENSE"
   ],
   "dsh": {
