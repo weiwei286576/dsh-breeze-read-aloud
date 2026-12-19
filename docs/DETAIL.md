@@ -21,7 +21,7 @@
 | `client/client.js` | DSH Web 客户端半：配置 React UI、样式、官方按钮显隐、自动朗读观察器、签到卡片、浏览器登录卡片 |
 | `locale/zh.json`, `locale/en.json` | 插件标题、摘要和详细文档入口 |
 | `icon.svg` | 原创语音朗读图标，经受 `./icon` 导出 |
-| `test/host.test.mjs` | Host 离线单元/路由测试（18 条） |
+| `test/host.test.mjs` | Host 离线单元/路由测试（22 条） |
 | `test/client.test.mjs` | 真实客户端 bundle + mock DOM 的测试（6 条） |
 | `README.md` | 用户安装、配置、开关语义、安全与限制 |
 | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md` | 开源发布、贡献与安全说明 |
@@ -55,10 +55,13 @@ DSH `readAloud` 会把 `failed` 呈现为 unavailable；配置好 Key 和音色�
 `synthesize(input, signal)`：
 
 1. 要求已有 Key，只以当前插件内存设置快照（含已保存的 `state.voiceId`）构造请求。即使 DSH 传入旧的或其它 `input.voice`，也忽略它，确保实际朗读与插件所选音色和试听一致；
-2. `POST https://api.breeze.blue/v1/text-to-speech/{voice_id}/stream?output_format=pcm`；
-3. 请求头带 `xi-api-key: <key>`、`content-type: application/json`，JSON 包含 `text`、`voice_settings` 及可选 `instructions`；
-4. 将上游响应体按收到的 chunk 原样 `yield` 给 DSH，由官方读取器播放；取消时把 `AbortSignal` 传给 `fetch` 并停止读取；
-5. 空响应或流中途异常会抛出带稳定错误码的 `SpeechSynthesisError`。
+2. 用 `prepareSpeechText()` 整理朗读文本：URL → `网页链接`，邮箱 → `邮箱地址`；常见运算符转口语词；camelCase/PascalCase/缩写在大小写边界拆词；`snake_case` 的下划线转短停顿；路径 `/`、`\` 转“斜杠”“反斜杠”；文件名中的 `.` 转“点”，但保留小数与版本号。整理结果仍须 ≤1000 字符；
+3. `POST https://api.breeze.blue/v1/text-to-speech/{voice_id}/stream?output_format=pcm`；
+4. 请求头带 `xi-api-key: <key>`、`content-type: application/json`，JSON 包含整理后的 `text`、`voice_settings` 及可选 `instructions`；
+5. 将上游响应体按收到的 chunk 原样 `yield` 给 DSH，由官方读取器播放；取消时把 `AbortSignal` 传给 `fetch` 并停止读取；
+6. 空响应或流中途异常会抛出带稳定错误码的 `SpeechSynthesisError`。
+
+文本整理是在 Host 内完成的纯函数，不增加模型调用或外部请求。它只针对朗读可懂度，不保证逐字还原：`action_required` 会读成“action，required”，`docs/breeze-read-aloud` 会读成“docs 斜杠 breeze read aloud”，`https://…` 只读“网页链接”。普通句子、中文标点、小数 `3.14`、版本号 `v0.3.0` 不会被改动；改写后若超过 1000 字符，优先在标点或空白边界截断。实现与边界测试见 `host/index.js` 的 `prepareSpeechText` 和 `test/host.test.mjs` 对应四条用例。
 
 HTTP 到 DSH 错误码：
 
@@ -213,10 +216,11 @@ html[data-breeze-manual="off"] button[data-read-aloud]{display:none !important}
 1. DSH 插件页已安装列表中 `dsh-breeze-read-aloud` 条目存在，进入“查看”后显示自定义配置页，含 API Key、音色、三个滑块、增强人声、instructions、两个开关、试听 / 保存按钮；
 2. 插件详情中 4 个组件均为“运行中”：`text-to-speech`、`breeze-tts`、`read-aloud`、`ui-read-aloud`；
 3. 初始状态显示“未配置”；填入有效 Breeze Key 后状态变为“已就绪”，成功读取账号音色目录，界面不回显明文 Key（只显示末 4 位提示）；
-4. 离线测试 Host 18 条、Client 6 条，共 24 条全部通过；覆盖音色一致性回归、暗色模式下拉配色、北京时间/UTC 签到调度、Cookie 不回显、积分解析、领取成功/已领取/失败/Cookie 失效路径、完整签到设置卡片渲染，以及浏览器 Cookie 筛选、浏览器定位、`site-login` 路由、Cookie 验证保存和客户端启动→取消→轮询成功流程；
+4. 离线测试 Host 22 条、Client 6 条，共 28 条全部通过；覆盖音色一致性回归、朗读文本整理、暗色模式下拉配色、北京时间/UTC 签到调度、Cookie 不回显、积分解析、领取成功/已领取/失败/Cookie 失效路径、完整签到设置卡片渲染，以及浏览器 Cookie 筛选、浏览器定位、`site-login` 路由、Cookie 验证保存和客户端启动→取消→轮询成功流程；
 5. 暗色模式下展开音色下拉，确认弹层为深色底、浅色文字；脱敏截图见 `docs/settings-dark-dropdown.png`；
 6. 浏览器登录在 2026-12-16 用本机 Edge 做过真实 CDP smoke：独立临时资料目录启动 →读取 Breeze 匿名 Cookie（不含登录 sid）→模拟验证拒绝时保持等待→取消关闭；再次启动并模拟验证通过后，回调收到了经筛选的 Cookie 头，成功后 Edge 进程已清理。测试未写入真实设置，真实账号登录后的成功路径仍依赖 Breeze 当前页面与登录流程。
 7. **未作为自动验收覆盖**：实际音频的主观听感、账号额度 / 计费、上游真实故障码与长回复自动朗读演示。音色目录读取成功不等同于对真实合成质量或计费的完整验收，建议配置自己的 Key 后手动试听。
+8. 2026-12-19 用真实 Breeze 合成对比原文与整理后文本，并用本机 `faster-whisper small` 复核：原文 `action_required`、`autoRead`、`docs/breeze-read-aloud`、Windows 路径和 URL 常被转写成乱码；整理后能稳定识别出 `Action Required`、`Auto Read`、`Manual Read`、`Guidance Scale`、“斜杠”“反斜杠”“网页链接”“邮箱地址”，`BREEZE_API_KEY` 也能按 `BREEZE, API, KEY` 读出。该验证为语音识别复核，不等同于人工主观听感评分。
 
 建议首次真实配置时依次验证：
 

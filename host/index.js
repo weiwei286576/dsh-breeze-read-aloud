@@ -36,6 +36,81 @@ const DEFAULT_VOICES = [
 ]
 const LOG = '[dsh-breeze-read-aloud]'
 
+/**
+ * Turn Markdown-derived prose into text that a speech model can pronounce
+ * naturally. DSH already removes Markdown syntax and code blocks before
+ * calling the provider; what remains can still contain identifiers, paths,
+ * URLs, and operators written for humans to read with their eyes.
+ *
+ * Keep this deliberately small and deterministic: ordinary prose and
+ * punctuation pass through unchanged, while technical tokens are rewritten
+ * into words and pauses that TTS models actually pronounce.
+ */
+export function prepareSpeechText(value) {
+  let text = String(value ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u00A0\u2007\u202F]/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+
+  // URLs and e-mail addresses are read as one short phrase instead of a
+  // stream of punctuation and letter names. Keep surrounding punctuation.
+  text = text
+    .replace(/\b(?:https?:\/\/|www\.)[^\s<>"'`，。！？；、（）【】]+/gi, '网页链接')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '邮箱地址')
+
+  // Common programming operators have unambiguous spoken forms.
+  text = text
+    .replace(/!==|!=|≠/g, ' 不等于 ')
+    .replace(/===|==/g, ' 等于 ')
+    .replace(/>=|≥/g, ' 大于等于 ')
+    .replace(/<=|≤/g, ' 小于等于 ')
+    .replace(/->|=>|→/g, ' 指向 ')
+    .replace(/&&/g, ' 并且 ')
+    .replace(/\|\|/g, ' 或者 ')
+
+  // Split camelCase / PascalCase / acronym boundaries before touching other
+  // separators. Example: HTTPServer -> HTTP Server, autoRead -> auto Read.
+  text = text
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+
+  // A snake_case underscore is a word separator. Replace it with a short
+  // pause so "action_required" is read as "action，required", not spelled
+  // out or pronounced as "underscore". Remove decoration underscores.
+  text = text
+    .replace(/([\p{L}\p{N}])_+(?=[\p{L}\p{N}])/gu, '$1，')
+    .replace(/_+/g, ' ')
+
+  // Hyphenated words and path separators should be spoken as words/pauses,
+  // not as punctuation names or skipped syllables.
+  text = text
+    .replace(/([A-Za-z])-(?=[A-Za-z])/g, '$1 ')
+    .replace(/([\p{L}\p{N}])\/(?=[\p{L}\p{N}])/gu, '$1 斜杠 ')
+    .replace(/\\/g, ' 反斜杠 ')
+
+  // Dots inside filenames and dotted identifiers are not sentence stops.
+  // Leave decimal numbers and version strings such as 3.14 / v0.3.0 alone.
+  text = text.replace(/([A-Za-z0-9])\.(?=[A-Za-z])/g, '$1 点 ')
+
+  text = text
+    .replace(/[ \t]+/g, ' ')
+    .replace(/[ \t]*，[ \t]*/g, '，')
+    .replace(/，{2,}/g, '，')
+    .replace(/，(?=[。！？；：,.!?;:])/g, '')
+    .replace(/([。！？；：,.!?;:])[ \t]*，/g, '$1')
+    .trim()
+    .replace(/^[，,;\s]+|[，,\s]+$/g, '')
+
+  // DSH segments to the provider's advertised limit. Rewriting can add a few
+  // spaces, so keep the final request within that same limit.
+  if (text.length > MAX_CHARACTERS) {
+    const cut = text.slice(0, MAX_CHARACTERS)
+    const boundary = Math.max(...[' ', '\n', '，', '。', '！', '？', '；', '、'].map(mark => cut.lastIndexOf(mark)))
+    text = (boundary > MAX_CHARACTERS * 0.6 ? cut.slice(0, boundary) : cut).trim()
+  }
+  return text || String(value ?? '').trim()
+}
+
 // Import the real error class when possible. The official read-aloud consumer
 // uses `instanceof SpeechSynthesisError` to retain the stable failure code.
 let SpeechSynthesisError = undefined
@@ -403,7 +478,7 @@ async function openSpeech({ apiKey, voiceId, text, speed, volume, guidanceScale,
     guidance_scale: clampNumber(guidanceScale, 1, 10, 1),
     use_speaker_boost: speakerBoost === true,
   }
-  const body = { text: String(text), voice_settings: voiceSettings }
+  const body = { text: prepareSpeechText(text), voice_settings: voiceSettings }
   if (typeof instructions === 'string' && instructions.trim()) body.instructions = instructions.trim().slice(0, 4000)
   let response
   try {

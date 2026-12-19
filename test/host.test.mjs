@@ -91,6 +91,42 @@ test('registers one provider and one loopback API route', () => {
   assert.equal(registrations.route.path, '/breeze-tts/api')
 })
 
+test('speech text keeps ordinary prose, punctuation, decimals and versions intact', () => {
+  const prose = '保留普通句子、中文标点，以及 — 破折号。'
+  assert.equal(plugin.prepareSpeechText(prose), prose)
+  assert.equal(plugin.prepareSpeechText('Version v0.3.0 costs 3.14 today.'), 'Version v0.3.0 costs 3.14 today.')
+  assert.equal(plugin.prepareSpeechText('第一行\r\n第二行'), '第一行\n第二行')
+})
+
+test('speech text turns identifiers, paths and filenames into pronounceable words', () => {
+  assert.equal(
+    plugin.prepareSpeechText('请检查 action_required，再检查 autoRead、HTTPServer 和 docs/breeze-read-aloud。'),
+    '请检查 action，required，再检查 auto Read、HTTP Server 和 docs 斜杠 breeze read aloud。',
+  )
+  assert.equal(
+    plugin.prepareSpeechText('C:\\Users\\slw\\test_file.txt 和 README.md'),
+    'C: 反斜杠 Users 反斜杠 slw 反斜杠 test，file 点 txt 和 README 点 md',
+  )
+  assert.equal(plugin.prepareSpeechText('BREEZE_API_KEY'), 'BREEZE，API，KEY')
+})
+
+test('speech text speaks URLs, e-mail addresses and operators instead of punctuation soup', () => {
+  assert.equal(
+    plugin.prepareSpeechText('详见 https://github.com/foo/bar_baz，或发到 foo.bar@example.com。'),
+    '详见 网页链接，或发到 邮箱地址。',
+  )
+  assert.equal(
+    plugin.prepareSpeechText('if (a !== b && c >= d) -> retry_api'),
+    'if (a 不等于 b 并且 c 大于等于 d) 指向 retry，api',
+  )
+})
+
+test('speech text stays within the provider limit after rewriting', () => {
+  const normalized = plugin.prepareSpeechText('docs/breeze_read-aloud '.repeat(120))
+  assert.ok(normalized.length <= 1000)
+  assert.ok(normalized.length > 900)
+})
+
 test('initial state is safe and does not expose a key', async () => {
   const response = await invoke('GET', '/breeze-tts/api/state')
   assert.equal(response.status, 200)
@@ -229,11 +265,15 @@ test('provider streams PCM chunks and maps HTTP failures to SpeechSynthesisError
     return new Response(stream, { status: 200 })
   })
   const chunks = []
-  for await (const chunk of registrations.provider.synthesize({ text: '你好', voice: 'voice-three' })) chunks.push(chunk)
+    for await (const chunk of registrations.provider.synthesize({ text: '请检查 action_required 和 docs/breeze-read-aloud。', voice: 'voice-three' })) chunks.push(chunk)
   assert.deepEqual([...Buffer.concat(chunks)], [1, 0, 2, 0, 3, 0])
   assert.equal(calls.length, 1)
   // A stale/foreign voice supplied by DSH must not override the selected voice.
   assert.equal(new URL(calls[0].url).pathname, '/v1/text-to-speech/voice-two/stream')
+  assert.equal(
+    JSON.parse(calls[0].init.body).text,
+    '请检查 action，required 和 docs 斜杠 breeze read aloud。',
+  )
 
   installFetch(async () => Response.json({ detail: 'bad key' }, { status: 401 }))
   let caught

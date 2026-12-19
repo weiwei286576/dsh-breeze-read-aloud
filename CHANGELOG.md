@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+
+- Make Breeze read technical prose as words rather than letter-by-letter
+  punctuation soup: split camelCase/PascalCase/acronym boundaries, turn
+  `snake_case` underscores into short pauses, read `-`/`/`/`\` naturally,
+  and spell out filenames/dotted identifiers without changing decimals or
+  version numbers.
+- Speak URLs, e-mail addresses and common programming operators as short
+  Chinese phrases instead of sending their raw punctuation to the speech
+  model.
+
+### Changed
+
+- Apply deterministic speech-text normalization inside the Breeze provider
+  before every synthesis request, while keeping the provider's 1000-character
+  request limit after rewriting.
+- Add four offline tests for prose preservation, technical identifiers and
+  paths, URLs/operators, and length bounding; verify with real Breeze audio
+  and local Whisper transcription.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

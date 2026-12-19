@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Breeze 语音朗读",
-    "description": "用 Breeze API 朗读助手回复，支持音色、语速、音量和情感表现调节、手动/自动朗读、浏览器登录获取 Cookie 与每日积分签到。",
+    "description": "用 Breeze API 朗读助手回复，支持音色、语速、音量和情感表现调节、标识符/路径/符号的口语化整理、手动/自动朗读、浏览器登录获取 Cookie 与每日积分签到。",
     "detail": "docs/DETAIL.md"
   }
 }
