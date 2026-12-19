@@ -127,6 +127,20 @@ test('speech text stays within the provider limit after rewriting', () => {
   assert.ok(normalized.length > 900)
 })
 
+test('Chinese speech selects Breeze standard TTS 2 with an explicit language code', () => {
+  assert.deepEqual(plugin.speechModelOptions('你好，请检查 action_required。'), {
+    model_id: 'breeze-tts-2',
+    language_code: 'zh',
+  })
+  assert.deepEqual(plugin.speechModelOptions('Mixed 中文 and English still uses the Chinese route.'), {
+    model_id: 'breeze-tts-2',
+    language_code: 'zh',
+  })
+  assert.deepEqual(plugin.speechModelOptions('Hello, this is an English-only reply.'), {})
+  assert.deepEqual(plugin.speechModelOptions('こんにちは、世界。'), {})
+  assert.deepEqual(plugin.speechModelOptions('안녕하세요.'), {})
+})
+
 test('initial state is safe and does not expose a key', async () => {
   const response = await invoke('GET', '/breeze-tts/api/state')
   assert.equal(response.status, 200)
@@ -229,6 +243,8 @@ test('preview proxies raw PCM with the saved and unsaved parameters', async () =
   const calls = installFetch(async (url, init) => {
     assert.equal(new URL(url).pathname, '/v1/text-to-speech/voice-two/stream')
     const body = JSON.parse(init.body)
+    assert.equal(body.model_id, 'breeze-tts-2')
+    assert.equal(body.language_code, 'zh')
     assert.equal(body.voice_settings.speed, 1.25)
     assert.equal(body.voice_settings.volume, 0.8)
     assert.equal(body.voice_settings.guidance_scale, 5)
@@ -270,10 +286,10 @@ test('provider streams PCM chunks and maps HTTP failures to SpeechSynthesisError
   assert.equal(calls.length, 1)
   // A stale/foreign voice supplied by DSH must not override the selected voice.
   assert.equal(new URL(calls[0].url).pathname, '/v1/text-to-speech/voice-two/stream')
-  assert.equal(
-    JSON.parse(calls[0].init.body).text,
-    '请检查 action，required 和 docs 斜杠 breeze read aloud。',
-  )
+  const providerBody = JSON.parse(calls[0].init.body)
+  assert.equal(providerBody.text, '请检查 action，required 和 docs 斜杠 breeze read aloud。')
+  assert.equal(providerBody.model_id, 'breeze-tts-2')
+  assert.equal(providerBody.language_code, 'zh')
 
   installFetch(async () => Response.json({ detail: 'bad key' }, { status: 401 }))
   let caught

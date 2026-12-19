@@ -22,6 +22,7 @@ const MAX_BODY_BYTES = 64 * 1024
 const MAX_VOICE_PAGES = 20
 const SAMPLE_RATE = 24_000
 const MAX_CHARACTERS = 1_000
+const STANDARD_TTS_MODEL = 'breeze-tts-2'
 const SAMPLE_TEXT = '你好，我是 Breeze。现在听到的是当前选择的音色和朗读参数。你可以先试听，再调整语速、音量和情感表现。'
 const SITE_ORIGIN = 'https://breezeblue.ai'
 const DEFAULT_CHECK_IN_TIME = '08:01'
@@ -109,6 +110,28 @@ export function prepareSpeechText(value) {
     text = (boundary > MAX_CHARACTERS * 0.6 ? cut.slice(0, boundary) : cut).trim()
   }
   return text || String(value ?? '').trim()
+}
+
+/**
+ * Pick an explicit Breeze synthesis route for Chinese prose.
+ *
+ * When model_id and language_code are omitted, Breeze automatically routes
+ * Chinese text to its multilingual model. In extended streamed requests that
+ * route can slow down and lose volume toward the end of a passage. Breeze's
+ * standard TTS 2 model with an explicit Chinese language code stayed at a
+ * stable level and pace in our repeated comparisons, and is also the default
+ * used by comparable Breeze clients. Only pin that route for Chinese text
+ * without Japanese or Korean scripts; leave other languages to Breeze's own
+ * automatic routing so multilingual voices keep working.
+ */
+export function speechModelOptions(value) {
+  const text = String(value ?? '')
+  const hasHan = /\p{Script=Han}/u.test(text)
+  const hasKanaOrHangul = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text)
+  if (hasHan && !hasKanaOrHangul) {
+    return { model_id: STANDARD_TTS_MODEL, language_code: 'zh' }
+  }
+  return {}
 }
 
 // Import the real error class when possible. The official read-aloud consumer
@@ -478,7 +501,8 @@ async function openSpeech({ apiKey, voiceId, text, speed, volume, guidanceScale,
     guidance_scale: clampNumber(guidanceScale, 1, 10, 1),
     use_speaker_boost: speakerBoost === true,
   }
-  const body = { text: prepareSpeechText(text), voice_settings: voiceSettings }
+  const spoken = prepareSpeechText(text)
+  const body = { text: spoken, ...speechModelOptions(spoken), voice_settings: voiceSettings }
   if (typeof instructions === 'string' && instructions.trim()) body.instructions = instructions.trim().slice(0, 4000)
   let response
   try {

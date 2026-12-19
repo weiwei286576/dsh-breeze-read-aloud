@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-19
+
+### Fixed
+
+- Keep Chinese read-aloud audio steady from start to finish. For Chinese prose,
+  send Breeze's standard TTS 2 model with an explicit `zh` language code
+  instead of letting the default route send it to the multilingual model.
+  Repeated live comparisons showed the default route slowing down and losing
+  volume toward the end of long replies; the explicit standard route stayed
+  at a stable level and pace. Other languages keep Breeze's automatic routing.
+
+### Tests
+
+- Add regression coverage for the script-based model route, and assert that
+  both preview and provider synthesis send the selected model and language.
+
 ## [0.3.1] - 2026-12-19
 
 ### Fixed
